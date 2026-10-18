@@ -388,7 +388,6 @@ class CloudflareFluxImageGenerator(ImageGenerator):
         }
         payload = {
             "prompt": cf_prompt[:1000],
-            "num_steps": 4,
         }
 
         async with aiohttp.ClientSession() as session:
