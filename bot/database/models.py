@@ -3,6 +3,7 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -308,4 +309,39 @@ class UserAttribution(Base, TimestampMixin):
     raw_payload: Mapped[str] = mapped_column(String(255))
 
     user: Mapped["User"] = relationship("User")
+
+
+class TrendSignal(Base, TimestampMixin):
+    __tablename__ = "trend_signals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_name: Mapped[str] = mapped_column(String(100), index=True)  # "vk", "telegram", "game_db", "official"
+    source_url: Mapped[str | None] = mapped_column(String(500))
+    title: Mapped[str] = mapped_column(String(500))
+    raw_content: Mapped[str] = mapped_column(Text)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    story_keyword: Mapped[str | None] = mapped_column(String(200), index=True)
+    engagement_metric: Mapped[str | None] = mapped_column(String(100))  # e.g. "views: 12000, comments: 45"
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class ImageGenerationLog(Base, TimestampMixin):
+    __tablename__ = "image_generation_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    post_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    provider: Mapped[str] = mapped_column(String(50), index=True)  # "gemini", "cloudflare", "kandinsky"
+    model: Mapped[str] = mapped_column(String(100))
+    prompt: Mapped[str] = mapped_column(Text)
+    visual_concept_json: Mapped[str | None] = mapped_column(Text)
+    image_url: Mapped[str | None] = mapped_column(String(1024))
+    file_path: Mapped[str | None] = mapped_column(String(500))
+    mime_type: Mapped[str | None] = mapped_column(String(50))
+    file_size_bytes: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(50), index=True)  # "SUCCESS", "FAILED", "RETRY"
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    attempt_number: Mapped[int] = mapped_column(Integer, default=1)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    evaluation_result_json: Mapped[str | None] = mapped_column(Text)
+
 

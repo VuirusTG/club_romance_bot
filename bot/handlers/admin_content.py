@@ -9,6 +9,7 @@ from bot.database.models import Story
 from bot.database.repositories import content, social
 from bot.handlers.common import ensure_user_from_callback, ensure_user_from_message
 from bot.services.content_engine.ai_generator import ContentAIEngine
+from bot.services.content_engine.content_strategist import ContentStrategist, TopicSignalCandidate
 from bot.services.content_engine.publishers import (
     InstagramPublisher,
     TelegramPublisher,
@@ -27,6 +28,7 @@ router = Router(name="admin_content")
 settings = get_settings()
 ai_engine = ContentAIEngine()
 _cached_ideas: dict[str, TopicIdea] = {}
+_cached_signals: dict[str, TopicSignalCandidate] = {}
 
 
 def _is_admin(user_id: int | None) -> bool:
@@ -61,11 +63,12 @@ async def _content_home_payload() -> tuple[str, InlineKeyboardMarkup]:
         f"🔗 Переходов по UTM: <b>{overview['attributions']}</b>"
     )
     kb = _menu([
-        [_btn("✨ Придумать пост (Автопилот)", "admin:content:auto_ideas")],
+        [_btn("🔥 Стратег Трендов (AI Signals)", "admin:content:trends")],
+        [_btn("✨ Автопилот тем из базы", "admin:content:auto_ideas")],
         [_btn("💡 Создать по теме (1 шаг)", "admin:content:smart_create"), _btn("🛠 По шагам", "admin:content:create")],
         [_btn(f"📝 Черновики ({overview['drafts']})", f"admin:content:list:{PostStatus.DRAFT.value}:1"), _btn(f"📅 Запланированные ({overview['scheduled']})", f"admin:content:list:{PostStatus.SCHEDULED.value}:1")],
         [_btn(f"✅ Опубликованные ({overview['published']})", f"admin:content:list:{PostStatus.PUBLISHED.value}:1"), _btn(f"❌ Ошибки ({overview['failed']})", f"admin:content:list:{PostStatus.FAILED.value}:1")],
-        [_btn("⚙️ Соцсети", "admin:content:settings")],
+        [_btn("⚙️ Соцсети & Провайдеры", "admin:content:settings")],
         [_btn("🔙 В админ-панель", "admin")],
     ])
     return text, kb
@@ -102,6 +105,28 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
     ]
     return text, _menu(rows)
 
+
+
+async def _send_art_preview(message: Message, post_id: int) -> None:
+    try:
+        async with AsyncSessionFactory() as session:
+            post = await social.get_post_with_variants(session, post_id)
+            if not post:
+                return
+            sample_prompt = next((v.image_prompt for v in post.variants if v.image_prompt), "")
+            sample_url = next((v.image_url for v in post.variants if v.image_url), None)
+            if not sample_url:
+                return
+
+        import os
+        from aiogram.types import FSInputFile
+        photo_val = FSInputFile(sample_url) if os.path.exists(sample_url) else sample_url
+        caption = f"🎨 <b>Арт для поста #{post_id}</b>"
+        if sample_prompt:
+            caption += f"\n<code>{sample_prompt[:180]}...</code>"
+        await message.answer_photo(photo=photo_val, caption=caption)
+    except Exception as pe:
+        logger.debug(f"Direct photo preview send skipped: {pe}")
 
 
 async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
@@ -141,7 +166,12 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
     # Image Prompt & Generated Art
     sample_prompt = next((v.image_prompt for v in post.variants if v.image_prompt), "Не сформирован")
     sample_url = next((v.image_url for v in post.variants if v.image_url), None)
-    image_url_info = f'\n🖼 <b>Арт:</b> <a href="{sample_url}">Посмотреть сгенерированное фото</a>' if sample_url else ""
+    if sample_url and sample_url.startswith("http"):
+        image_url_info = f'\n🖼 <b>Арт:</b> <a href="{sample_url}">Посмотреть сгенерированное фото</a>'
+    elif sample_url:
+        image_url_info = f'\n🖼 <b>Арт сохранён:</b> <code>{sample_url}</code>'
+    else:
+        image_url_info = ""
     prompt_snippet = sample_prompt[:300] + "..." if len(sample_prompt) > 300 else sample_prompt
 
     lines.append("\n──────────────────────")
@@ -159,10 +189,11 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
             rows.append(retry_buttons[i:i+2])
 
     action_row = [
-        _btn("🖼 Сменить фото", f"admin:content:set_img:{post.id}"),
-        _btn("🔄 AI Реген", f"admin:content:regen:{post.id}"),
+        _btn("🎨 Перегенерировать Арт", f"admin:content:regen_art:{post.id}"),
+        _btn("🔄 Полный AI Реген", f"admin:content:regen:{post.id}"),
     ]
     rows.append(action_row)
+    rows.append([_btn("🖼 Свой URL / Фото", f"admin:content:set_img:{post.id}")])
 
     if post.status in [PostStatus.DRAFT.value, PostStatus.SCHEDULED.value, PostStatus.FAILED.value]:
         rows.append([
@@ -363,6 +394,91 @@ async def _create_post_from_idea(session: AsyncSession, user_id: int, idea: Topi
     return post.id
 
 
+@router.callback_query(F.data == "admin:content:trends")
+async def content_trends_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    await callback.answer("Анализирую сигналы трендов и обновлений...")
+    if callback.message:
+        await callback.message.edit_text("📡 Собираю сигналы из Telegram, VK и базы игры...")
+
+    try:
+        async with AsyncSessionFactory() as session:
+            candidates = await ContentStrategist.analyze_and_rank_topics(session, limit=5)
+
+        for c in candidates:
+            _cached_signals[c.topic_id] = c
+
+        rows = []
+        for c in candidates:
+            verified_mark = "✅" if c.is_verified else "💬"
+            rows.append([_btn(f"{verified_mark} {c.title[:42]}...", f"admin:content:pick_signal:{c.topic_id}")])
+
+        rows.append([_btn("🔄 Обновить сигналы", "admin:content:trends"), _btn("🔙 К контенту", "admin:content:home")])
+
+        text = (
+            "🔥 <b>AI Content Strategist — Тренды и Сигналы</b>\n\n"
+            "Собраны актуальные сигналы из официальных новостей, статистики базы и фанатских обсуждений.\n"
+            "<i>(✅ — подтверждённые разработчиками факты, 💬 — трендовые темы обсуждений)</i>\n\n"
+            "Выберите тему для генерации поста:"
+        )
+        if callback.message:
+            await callback.message.edit_text(text, reply_markup=_menu(rows))
+    except Exception as e:
+        logger.exception("Failed to analyze trend signals: %s", e)
+        if callback.message:
+            await callback.message.edit_text(
+                f"❌ <b>Ошибка сбора трендов:</b>\n<code>{str(e)[:300]}</code>",
+                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
+            )
+
+
+@router.callback_query(F.data.startswith("admin:content:pick_signal:"))
+async def content_pick_signal_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    topic_id = callback.data.split(":")[3]
+    candidate = _cached_signals.get(topic_id)
+    if not candidate:
+        await callback.answer("Тема устарела, обновляю...", show_alert=True)
+        return
+
+    await callback.answer("Создаю пост по тренду...")
+    if callback.message:
+        await callback.message.edit_text(
+            f"⏳ Создаю пост:\n<b>{candidate.title}</b>\n\n"
+            f"🎯 Цель: <i>{candidate.strategic_goal.upper()}</i> | Новелла: <i>{candidate.target_story}</i>\n"
+            "Генерирую тексты и арт..."
+        )
+
+    try:
+        async with AsyncSessionFactory() as session:
+            # Map candidate to TopicIdea structure for _create_post_from_idea
+            idea = TopicIdea(
+                id=candidate.topic_id,
+                title=candidate.title,
+                target_story=candidate.target_story,
+                main_point=candidate.main_point,
+                suggested_cta="Переходите в бота для полного разбора!",
+            )
+            post_id = await _create_post_from_idea(session, callback.from_user.id, idea)
+
+        payload = await _post_preview_payload(post_id)
+        if payload and callback.message:
+            text, kb = payload
+            await callback.message.edit_text(text, reply_markup=kb)
+            await _send_art_preview(callback.message, post_id)
+    except Exception as e:
+        logger.exception("Failed to generate post from signal %s: %s", topic_id, e)
+        if callback.message:
+            await callback.message.edit_text(
+                f"❌ <b>Ошибка генерации:</b>\n<code>{str(e)[:300]}</code>",
+                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
+            )
+
+
 @router.callback_query(F.data == "admin:content:auto_ideas")
 async def content_auto_ideas_callback(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
@@ -415,6 +531,7 @@ async def content_pick_idea_callback(callback: CallbackQuery) -> None:
         if payload and callback.message:
             text, kb = payload
             await callback.message.edit_text(text, reply_markup=kb)
+            await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed to generate post from idea: %s", e)
         if callback.message:
@@ -442,6 +559,7 @@ async def content_instant_random_callback(callback: CallbackQuery) -> None:
         if payload and callback.message:
             text, kb = payload
             await callback.message.edit_text(text, reply_markup=kb)
+            await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed in instant random post: %s", e)
         if callback.message:
@@ -619,6 +737,61 @@ async def content_delete_post_callback(callback: CallbackQuery) -> None:
         await callback.message.edit_text(text, reply_markup=kb)
 
 
+@router.callback_query(F.data.startswith("admin:content:regen_art:"))
+async def content_regenerate_art_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    post_id = int(callback.data.split(":")[3])
+    await callback.answer("Генерирую новый арт...")
+
+    try:
+        async with AsyncSessionFactory() as session:
+            post = await social.get_post_with_variants(session, post_id)
+            if not post:
+                return
+            story_title = post.target_story.title if post.target_story else ""
+            sample_text = post.source_text
+            for v in post.variants:
+                if v.text:
+                    sample_text = v.text
+                    break
+
+            from bot.services.content_engine.art_director import ArtDirector
+            concept = ArtDirector.create_concept(
+                topic=post.topic,
+                text=sample_text,
+                target_story=story_title,
+            )
+
+            img_res = await ai_engine.generate_image(
+                prompt=concept.final_prompt,
+                concept=concept,
+                apply_overlay=True,
+            )
+
+            if img_res.is_success and (img_res.image_url or img_res.local_path):
+                final_img = img_res.image_url or img_res.local_path
+                for var in post.variants:
+                    await social.update_variant_image(session, var.id, final_img, concept.final_prompt)
+            else:
+                await callback.answer(f"Ошибка генератора: {img_res.error_message[:100]}", show_alert=True)
+                return
+
+        payload = await _post_preview_payload(post_id)
+        if payload and callback.message:
+            text, kb = payload
+            await callback.message.edit_text(text, reply_markup=kb)
+            await _send_art_preview(callback.message, post_id)
+    except Exception as e:
+        logger.exception("Failed to regenerate art for post %s: %s", post_id, e)
+        if callback.message:
+            await callback.message.edit_text(
+                f"❌ <b>Ошибка генерации арта:</b>\n<code>{str(e)[:300]}</code>",
+                reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]])
+            )
+
+
 @router.callback_query(F.data.startswith("admin:content:regen:"))
 async def content_regenerate_callback(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
@@ -648,6 +821,7 @@ async def content_regenerate_callback(callback: CallbackQuery) -> None:
         if payload and callback.message:
             text, kb = payload
             await callback.message.edit_text(text, reply_markup=kb)
+            await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed to regenerate post %s: %s", post_id, e)
         if callback.message:
@@ -719,6 +893,7 @@ async def content_fsm_message_handler(message: Message) -> None:
             if payload:
                 text_p, kb_p = payload
                 await wait_msg.edit_text(text_p, reply_markup=kb_p)
+                await _send_art_preview(wait_msg, post_id)
         except Exception as e:
             logger.exception("Failed in content_create_smart: %s", e)
             await wait_msg.edit_text(
@@ -755,6 +930,7 @@ async def content_fsm_message_handler(message: Message) -> None:
             if payload:
                 text_p, kb_p = payload
                 await wait_msg.edit_text(text_p, reply_markup=kb_p)
+                await _send_art_preview(wait_msg, post_id)
         except Exception as e:
             logger.exception("Failed in content_create_cta: %s", e)
             await wait_msg.edit_text(

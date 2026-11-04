@@ -383,36 +383,37 @@ def test_kandinsky_image_generator():
 
 
 def test_default_image_generator_archetypes_and_key():
-    from bot.services.content_engine.ai_generator import DefaultImageGenerator, ContentAIEngine
+    from bot.services.content_engine.art_prompt_generator import ArtPromptGenerator
+    from bot.services.content_engine.ai_generator import ContentAIEngine
 
     # Test archetype prompt translations
-    sn_prompt = DefaultImageGenerator._to_visual_english_prompt("Секрет Небес ветка с Люцифером")
+    sn_prompt = ArtPromptGenerator.build_visual_english_prompt("Секрет Небес ветка с Люцифером")
     assert "wings" in sn_prompt or "celestial" in sn_prompt or "divine" in sn_prompt
     assert "Romance Club" in sn_prompt
 
-    nil_prompt = DefaultImageGenerator._to_visual_english_prompt("Песнь о Красном Ниле Амен")
+    nil_prompt = ArtPromptGenerator.build_visual_english_prompt("Песнь о Красном Ниле Амен")
     assert "Egyptian" in nil_prompt
 
-    dil_prompt = DefaultImageGenerator._to_visual_english_prompt("Дракула История Любви замок")
+    dil_prompt = ArtPromptGenerator.build_visual_english_prompt("Дракула История Любви замок")
     assert "gothic" in dil_prompt or "castle" in dil_prompt
 
-    # Test ContentAIEngine initialization with pollinations_api_key
-    engine = ContentAIEngine(api_key=None, pollinations_api_key="pk_mock_key")
-    assert engine.default_generator.pollinations_api_key == "pk_mock_key"
+    # Test ContentAIEngine router initialization
+    engine = ContentAIEngine(api_key=None)
+    assert engine.image_router is not None
+    assert engine.image_router.gemini_provider is not None
 
 
 def test_cloudflare_flux_image_generator():
-    from bot.services.content_engine.ai_generator import CloudflareFluxImageGenerator, ContentAIEngine
+    from bot.services.content_engine.image_providers import CloudflareFluxProvider
+    from bot.services.content_engine.ai_generator import ContentAIEngine
 
-    gen = CloudflareFluxImageGenerator("cf_mock_token", "cf_mock_acc")
-    prompt = gen._build_cf_prompt("Героиня в саду --ar 4:5")
-    assert "--ar 4:5" not in prompt
-    assert "Romance Club aesthetic" in prompt
-    assert "vertical 4:5" in prompt
+    gen = CloudflareFluxProvider("cf_mock_acc", "cf_mock_token")
+    assert gen.is_configured() is True
+    assert gen.provider_name == "cloudflare"
 
     # ContentAIEngine initialization
     engine = ContentAIEngine(api_key=None, cloudflare_api_token="cf_tok", cloudflare_account_id="cf_acc")
-    assert engine.cloudflare_generator is not None
+    assert engine.image_router.cloudflare_provider.is_configured() is True
     assert engine.cloudflare_generator.api_token == "cf_tok"
     assert engine.cloudflare_generator.account_id == "cf_acc"
 

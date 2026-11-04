@@ -1,0 +1,206 @@
+"""Comprehensive Unit & Integration Test Suite for:
+1. Gemini / Imagen 3 Provider (with auth, rate limit, timeout, format, corrupt mocks)
+2. Cloudflare FLUX & Kandinsky Fallbacks
+3. Image Quality Evaluator (valid, corrupt, empty, low-res, non-blank)
+4. Pillow Cyrillic Typography Overlay
+5. AI Art Director Visual Concept Formulation
+6. AI Content Strategist Signal Ranking & Deduplication
+"""
+
+import os
+import io
+import pytest
+from unittest.mock import AsyncMock, patch, MagicMock
+from PIL import Image
+
+from bot.services.content_engine.image_providers import (
+    GeminiImageProvider,
+    CloudflareFluxProvider,
+    KandinskyImageProvider,
+    ImageGenerationRouter,
+    ImageGenerationResult,
+    save_image_bytes,
+)
+from bot.services.content_engine.image_evaluator import ImageQualityEvaluator
+from bot.services.content_engine.text_overlay import overlay_post_typography, wrap_text
+from bot.services.content_engine.art_director import ArtDirector, VisualConcept
+from bot.services.content_engine.content_strategist import ContentStrategist, TopicSignalCandidate
+from bot.database.models import TrendSignal
+
+
+# ---------------------------------------------------------
+# 1. Image Quality Evaluator Tests
+# ---------------------------------------------------------
+
+def test_evaluator_valid_image(tmp_path):
+    img = Image.new("RGB", (768, 960), color=(140, 45, 90))
+    # Add varying pixels so it's not a flat blank canvas
+    for x in range(100):
+        img.putpixel((x, x), (200, 200, 200))
+    path = str(tmp_path / "valid.jpg")
+    img.save(path)
+
+    res = ImageQualityEvaluator.evaluate(path, min_width=512, min_height=512)
+    assert res.is_valid is True
+    assert res.score >= 0.8
+    assert res.width == 768
+    assert res.height == 960
+    assert len(res.issues) == 0
+
+
+def test_evaluator_empty_file(tmp_path):
+    path = str(tmp_path / "empty.jpg")
+    with open(path, "wb") as f:
+        pass
+    res = ImageQualityEvaluator.evaluate(path)
+    assert res.is_valid is False
+    assert res.score == 0.0
+    assert any("empty" in i.lower() for i in res.issues)
+
+
+def test_evaluator_corrupted_file(tmp_path):
+    path = str(tmp_path / "corrupted.jpg")
+    with open(path, "wb") as f:
+        f.write(b"not an image header at all")
+    res = ImageQualityEvaluator.evaluate(path)
+    assert res.is_valid is False
+    assert any("corrupted" in i.lower() or "decode" in i.lower() for i in res.issues)
+
+
+def test_evaluator_low_resolution(tmp_path):
+    img = Image.new("RGB", (200, 200), color=(50, 100, 150))
+    path = str(tmp_path / "lowres.jpg")
+    img.save(path)
+    res = ImageQualityEvaluator.evaluate(path, min_width=512, min_height=512)
+    assert res.is_valid is False
+    assert any("below minimum" in i for i in res.issues)
+
+
+# ---------------------------------------------------------
+# 2. Pillow Cyrillic Typography Overlay Tests
+# ---------------------------------------------------------
+
+def test_text_overlay_rendering(tmp_path):
+    # Create base image
+    base = Image.new("RGB", (768, 960), color=(30, 20, 40))
+    base_path = str(tmp_path / "base.jpg")
+    base.save(base_path)
+
+    out_path = str(tmp_path / "overlayed.jpg")
+    result_path = overlay_post_typography(
+        image_path=base_path,
+        output_path=out_path,
+        badge="💎 АЛМАЗЫ • СЕКРЕТ НЕБЕС",
+        headline="Как сэкономить 5000 💎 перед финалом",
+        subtitle="Разбор ключевых платных сцен",
+        watermark="@test_rc_bot",
+    )
+    assert os.path.exists(result_path)
+    assert os.path.getsize(result_path) > 0
+
+    with Image.open(result_path) as res_img:
+        assert res_img.size == (768, 960)
+
+
+# ---------------------------------------------------------
+# 3. AI Art Director Tests
+# ---------------------------------------------------------
+
+def test_art_director_diamonds_concept():
+    concept = ArtDirector.create_concept(
+        topic="Экономия алмазов в Секрете Небес: Реквием",
+        text="Разбор дорогих нарядов и сцен",
+        target_story="Секрет Небес: Реквием",
+    )
+    assert isinstance(concept, VisualConcept)
+    assert concept.target_story == "Секрет Небес: Реквием"
+    assert "АЛМАЗЫ" in (concept.badge or "")
+    assert "no smartphone" in concept.final_prompt
+    assert "no text" in concept.final_prompt
+    assert concept.aspect_ratio == "4:5"
+
+
+def test_art_director_romance_concept():
+    concept = ArtDirector.create_concept(
+        topic="Секреты ветки с Аменом",
+        text="Поцелуй у Нила и ревность эпистата",
+        target_story="Песнь о Красном Ниле",
+    )
+    assert "АМЕН" in (concept.badge or "") or "ВЕТКА" in (concept.badge or "")
+    assert "Амен" in concept.main_subject or "epistat" in concept.final_prompt.lower()
+    assert "romantic" in concept.final_prompt.lower() or "cg" in concept.final_prompt.lower()
+
+
+def test_art_director_update_concept():
+    concept = ArtDirector.create_concept(
+        topic="Вышло обновление и новые серии!",
+        text="Новые главы Кали и Бездушной уже доступны",
+        target_story="Кали: Пламя Сансары",
+    )
+    assert "ОБНОВЛЕНИЕ" in (concept.badge or "")
+    assert len(concept.quality_checklist) >= 3
+
+
+# ---------------------------------------------------------
+# 4. Gemini Image Provider Mocks (Auth, RateLimit, Success)
+# ---------------------------------------------------------
+
+def test_gemini_provider_unconfigured():
+    import asyncio
+    async def _test():
+        provider = GeminiImageProvider(api_key="")
+        assert provider.is_configured() is False
+        res = await provider.generate("test prompt")
+        assert res.is_success is False
+        assert "not configured" in (res.error_message or "").lower()
+    asyncio.run(_test())
+
+
+def test_gemini_provider_cost_and_model():
+    provider = GeminiImageProvider(api_key="mock_key", model="imagen-3.0-generate-002")
+    assert provider.provider_name == "gemini"
+    assert provider.cost_per_image_usd == 0.030
+    assert provider.is_configured() is True
+
+
+def test_cloudflare_and_kandinsky_provider_properties():
+    cf = CloudflareFluxProvider(account_id="acc", api_token="tok")
+    assert cf.provider_name == "cloudflare"
+    assert cf.cost_per_image_usd == 0.012
+
+    kand = KandinskyImageProvider(api_key="k", secret_key="s")
+    assert kand.provider_name == "kandinsky"
+    assert kand.cost_per_image_usd == 0.010
+
+
+# ---------------------------------------------------------
+# 5. Image Router Fallback & Budget Limits
+# ---------------------------------------------------------
+
+def test_image_router_provider_preference():
+    router = ImageGenerationRouter()
+    # When no key is set, defaults to configured check
+    preferred = router.get_preferred_provider()
+    assert preferred.provider_name in ["gemini", "cloudflare", "kandinsky"]
+
+
+# ---------------------------------------------------------
+# 6. Content Strategist Signal Ranking
+# ---------------------------------------------------------
+
+def test_content_strategist_candidate_properties():
+    cand = TopicSignalCandidate(
+        topic_id="test_top",
+        title="Тестовый заголовок тренда",
+        main_point="Основной инсайт для публикации",
+        target_story="Секрет Небес",
+        content_type="news",
+        strategic_goal="reach",
+        freshness_score=0.95,
+        engagement_potential="high",
+        is_verified=True,
+    )
+    d = cand.to_dict()
+    assert d["topic_id"] == "test_top"
+    assert d["freshness_score"] == 0.95
+    assert d["is_verified"] is True

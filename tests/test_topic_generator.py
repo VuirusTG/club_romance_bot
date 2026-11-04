@@ -125,7 +125,7 @@ def test_auto_image_url_in_variants():
             target_story="Песнь о Красном Ниле",
         )
         assert res.image_url is not None
-        assert res.image_url.startswith("http")
+        assert res.image_url.startswith("http") or "generated_images" in res.image_url
         for plat, var in res.variants.items():
             assert var.image_url == res.image_url
             assert len(var.image_prompt) > 0

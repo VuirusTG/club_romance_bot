@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sqlite3 \
     curl \
     ca-certificates \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # Create dedicated non-root application user (UID 1000 for HF Spaces compatibility)

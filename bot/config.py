@@ -20,11 +20,33 @@ class Settings(BaseSettings):
     threads_user_id: str | None = None
     threads_access_token: str | None = None
     openai_api_key: str | None = None
+    openai_base_url: str | None = None
+    openai_model: str = "gpt-4o-mini"
     kandinsky_api_key: str | None = None
     kandinsky_secret_key: str | None = None
-    pollinations_api_key: str | None = None
+
+    # Image Generation Provider Configuration
+    image_provider: str = "auto"  # "gemini", "cloudflare", "kandinsky", "auto"
+    image_model: str = "imagen-3.0-generate-002"
+    image_api_key: str | None = None
+    image_generation_enabled: bool = True
+    image_dry_run: bool = False
+    image_max_retries: int = 2
+    image_request_timeout: int = 120
+    image_max_cost_per_image_usd: float = 0.06
+    monthly_image_budget_usd: float = 10.0
+
+    # Gemini API
+    gemini_api_key: str | None = None
+
+    # Text / Image Overlay Settings
+    image_text_mode: str = "OVERLAY_TEXT_MODE"  # "OVERLAY_TEXT_MODE" or "AI_TEXT_MODE"
+
+    # Cloudflare Workers AI
     cloudflare_api_token: str | None = None
     cloudflare_account_id: str | None = None
+    cloudflare_text_model: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    cloudflare_image_model: str = "@cf/black-forest-labs/flux-1-schnell"
     social_publish_dry_run: bool = True
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

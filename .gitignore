@@ -7,6 +7,9 @@ club_romance_before_*.db
 *.sqlite
 logs/
 backups/
+club_romance_backup_*.db
+data/generated_images/*
+!data/generated_images/.gitkeep
 .pytest_cache/
 .pnpm-store/
 *.zip

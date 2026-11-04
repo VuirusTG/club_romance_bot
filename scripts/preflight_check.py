@@ -29,7 +29,7 @@ def check_python_version() -> bool:
 
 def check_dependencies() -> bool:
     print("2. Checking installed packages...")
-    required = ["aiogram", "sqlalchemy", "aiosqlite", "dotenv", "pydantic_settings"]
+    required = ["aiogram", "sqlalchemy", "aiosqlite", "dotenv", "pydantic_settings", "PIL"]
     missing = []
     for pkg in required:
         try:

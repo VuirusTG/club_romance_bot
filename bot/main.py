@@ -52,9 +52,13 @@ async def handle_health(request: web.Request) -> web.Response:
 
 
 async def start_web_server(port: int) -> web.AppRunner:
+    import os
+    os.makedirs("data/generated_images", exist_ok=True)
+
     app = web.Application()
     app.router.add_get("/", handle_root)
     app.router.add_get("/health", handle_health)
+    app.router.add_static("/images", "data/generated_images")
     runner = web.AppRunner(app)
     await runner.setup()
 

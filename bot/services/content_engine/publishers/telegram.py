@@ -51,9 +51,15 @@ class TelegramPublisher(BaseSocialPublisher):
                 except ValueError:
                     pass
             if variant.image_url:
+                import os
+                from aiogram.types import FSInputFile
+                if os.path.exists(variant.image_url):
+                    photo_val = FSInputFile(variant.image_url)
+                else:
+                    photo_val = variant.image_url
                 msg = await self.bot.send_photo(
                     chat_id=channel_id,
-                    photo=variant.image_url,
+                    photo=photo_val,
                     caption=variant.text,
                     parse_mode=ParseMode.HTML,
                 )

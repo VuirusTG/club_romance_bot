@@ -12,6 +12,8 @@ services:
       - ./club_romance.db:/app/club_romance.db
       # Mount application logs directory
       - ./logs:/app/logs
+      # Mount generated content and images directory
+      - ./data:/app/data
     ports:
       - "7860:7860"
     environment:

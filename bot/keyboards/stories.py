@@ -29,6 +29,9 @@ def story_card(story_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="👥 Персонажи", callback_data=f"chars:{story_id}"),
             ],
             [
+                InlineKeyboardButton(text="💎 Калькулятор АЛ", callback_data=f"al:story:{story_id}"),
+            ],
+            [
                 InlineKeyboardButton(text="⭐ В избранное", callback_data=f"fav:story:{story_id}"),
                 InlineKeyboardButton(text="🔔 Подписка", callback_data=f"sub:{story_id}"),
             ],

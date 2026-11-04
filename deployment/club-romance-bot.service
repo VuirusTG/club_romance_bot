@@ -21,7 +21,7 @@ StartLimitBurst=5
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/club-romance-bot/club_romance.db /opt/club-romance-bot/logs /opt/club-romance-bot/backups
+ReadWritePaths=/opt/club-romance-bot/club_romance.db /opt/club-romance-bot/logs /opt/club-romance-bot/backups /opt/club-romance-bot/data
 PrivateTmp=true
 
 # Logging

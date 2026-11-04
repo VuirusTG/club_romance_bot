@@ -5,6 +5,7 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(text="📖 Истории", callback_data="stories:p:1"),
+            InlineKeyboardButton(text="💎 Калькулятор АЛ", callback_data="al:hub"),
         ],
         [
             InlineKeyboardButton(text="👤 Персонажи", callback_data="char_stories"),
