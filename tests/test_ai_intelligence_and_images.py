@@ -204,3 +204,34 @@ def test_content_strategist_candidate_properties():
     assert d["topic_id"] == "test_top"
     assert d["freshness_score"] == 0.95
     assert d["is_verified"] is True
+
+
+def test_topic_idea_suggested_cta_and_defaults_compatibility():
+    from bot.services.content_engine.topic_generator import TopicIdea
+
+    # Test initialization with suggested_cta keyword argument
+    idea1 = TopicIdea(
+        id="sig_1",
+        title="Новые серии СН2",
+        target_story="Секрет Небес 2",
+        main_point="Главные развилки обновления",
+        suggested_cta="Переходите в бота для полного разбора!",
+    )
+    assert idea1.cta == "Переходите в бота для полного разбора!"
+    assert idea1.topic == "Новые серии СН2"
+    assert idea1.category == "general"
+
+    # Test initialization with standard cta and category
+    idea2 = TopicIdea(
+        id="sig_2",
+        category="diamonds",
+        title="Траты на Мальбонте",
+        topic="Траты на Мальбонте",
+        main_point="120 алмазов за сцену",
+        facts="Драматичный диалог",
+        cta="Подпишитесь",
+        target_story="Секрет Небес 2",
+    )
+    assert idea2.cta == "Подпишитесь"
+    assert idea2.category == "diamonds"
+

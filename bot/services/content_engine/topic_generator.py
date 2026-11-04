@@ -13,15 +13,24 @@ from bot.services.content_engine.story_lore import get_story_lore, is_generic_he
 @dataclass
 class TopicIdea:
     id: str
-    category: str
-    title: str
-    topic: str
-    main_point: str
-    facts: str
-    cta: str
-    target_story: str
+    category: str = "general"
+    title: str = ""
+    topic: str = ""
+    main_point: str = ""
+    facts: str = ""
+    cta: str = ""
+    target_story: str = ""
     character_name: str | None = None
     image_concept: str = ""
+    suggested_cta: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.suggested_cta and not self.cta:
+            self.cta = self.suggested_cta
+        if not self.topic and self.title:
+            self.topic = self.title
+        elif not self.title and self.topic:
+            self.title = self.topic
 
 
 # Fallback knowledge base for top stories and favorites when DB details are sparse

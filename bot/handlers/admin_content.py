@@ -458,10 +458,13 @@ async def content_pick_signal_callback(callback: CallbackQuery) -> None:
             # Map candidate to TopicIdea structure for _create_post_from_idea
             idea = TopicIdea(
                 id=candidate.topic_id,
+                category=candidate.content_type or "trends",
                 title=candidate.title,
-                target_story=candidate.target_story,
+                topic=candidate.title,
                 main_point=candidate.main_point,
-                suggested_cta="Переходите в бота для полного разбора!",
+                facts="",
+                cta="Переходите в бота для полного разбора!",
+                target_story=candidate.target_story,
             )
             post_id = await _create_post_from_idea(session, callback.from_user.id, idea)
 
