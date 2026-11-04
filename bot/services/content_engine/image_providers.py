@@ -128,27 +128,55 @@ def save_image_bytes(
 
 
 async def upload_image_to_cdn(local_path: str) -> str | None:
-    """Attempts to upload local image to public CDN for external social platforms (VK/Insta).
+    """Attempts to upload local image to public CDN for external social platforms (VK/Insta/TG).
 
-    Falls back to local file path if network/upload fails.
+    Tiers:
+    1. Freeimage.host API (fast, permanent HTTPS CDN links on iili.io)
+    2. Uguu.se (fallback)
+    Falls back to None if network/upload fails.
     """
+    if not local_path or not os.path.exists(local_path):
+        return None
+
+    # Tier 1: Freeimage.host API (Permanent CDN)
     try:
         async with aiohttp.ClientSession() as session:
-            # 1. Try litterbox / uguu
+            with open(local_path, "rb") as f:
+                data = aiohttp.FormData()
+                data.add_field("key", "6d207e02198a847aa98d0a2a901485a5")
+                data.add_field("action", "upload")
+                data.add_field("source", f, filename=os.path.basename(local_path))
+                async with session.post(
+                    "https://freeimage.host/api/1/upload",
+                    data=data,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status == 200:
+                        res = await resp.json()
+                        url = res.get("image", {}).get("url")
+                        if url:
+                            return url
+    except Exception as e:
+        logger.debug(f"Freeimage CDN upload failed: {e}")
+
+    # Tier 2: Uguu.se fallback
+    try:
+        async with aiohttp.ClientSession() as session:
             with open(local_path, "rb") as f:
                 data = aiohttp.FormData()
                 data.add_field("files[]", f, filename=os.path.basename(local_path))
                 async with session.post(
                     "https://uguu.se/upload.php",
                     data=data,
-                    timeout=aiohttp.ClientTimeout(total=10),
+                    timeout=aiohttp.ClientTimeout(total=8),
                 ) as resp:
                     if resp.status == 200:
                         res = await resp.json(content_type=None)
                         if res.get("success") and res.get("files"):
                             return res["files"][0]["url"]
     except Exception as e:
-        logger.debug(f"CDN upload fallback to local storage: {e}")
+        logger.debug(f"Uguu CDN upload fallback failed: {e}")
+
     return None
 
 

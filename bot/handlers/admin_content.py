@@ -118,15 +118,44 @@ async def _send_art_preview(message: Message, post_id: int) -> None:
             if not sample_url:
                 return
 
+        import html
         import os
         from aiogram.types import FSInputFile
-        photo_val = FSInputFile(sample_url) if os.path.exists(sample_url) else sample_url
+        from aiogram.enums import ParseMode
+
+        photo_val = None
+        if sample_url.startswith("http://") or sample_url.startswith("https://"):
+            photo_val = sample_url
+        else:
+            abs_path = os.path.abspath(sample_url)
+            if os.path.isfile(abs_path):
+                photo_val = FSInputFile(abs_path)
+
+        if not photo_val:
+            logger.warning(f"No valid photo file or URL found to send art preview for post {post_id}: {sample_url}")
+            return
+
+        escaped_prompt = html.escape(sample_prompt[:180]) if sample_prompt else ""
         caption = f"🎨 <b>Арт для поста #{post_id}</b>"
-        if sample_prompt:
-            caption += f"\n<code>{sample_prompt[:180]}...</code>"
-        await message.answer_photo(photo=photo_val, caption=caption)
+        if escaped_prompt:
+            caption += f"\n<code>{escaped_prompt}...</code>"
+
+        bot_client = message.bot
+        if bot_client:
+            await bot_client.send_photo(
+                chat_id=message.chat.id,
+                photo=photo_val,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await message.answer_photo(
+                photo=photo_val,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
     except Exception as pe:
-        logger.debug(f"Direct photo preview send skipped: {pe}")
+        logger.warning(f"Could not send art preview photo for post {post_id}: {pe}")
 
 
 async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
@@ -167,11 +196,13 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
     sample_prompt = next((v.image_prompt for v in post.variants if v.image_prompt), "Не сформирован")
     sample_url = next((v.image_url for v in post.variants if v.image_url), None)
     if sample_url and sample_url.startswith("http"):
-        image_url_info = f'\n🖼 <b>Арт:</b> <a href="{sample_url}">Посмотреть сгенерированное фото</a>'
+        image_url_info = f'\n🖼 <b>Арт:</b> <a href="{sample_url}">Открыть сгенерированный арт</a>'
+    elif sample_url and os.path.exists(sample_url):
+        image_url_info = '\n🖼 <b>Арт:</b> <i>Сохранён локально и отправлен в чат фото-сообщением 📸</i>'
     elif sample_url:
-        image_url_info = f'\n🖼 <b>Арт сохранён:</b> <code>{sample_url}</code>'
+        image_url_info = f'\n🖼 <b>Арт:</b> <code>{sample_url}</code>'
     else:
-        image_url_info = ""
+        image_url_info = '\n🖼 <b>Арт:</b> <i>Не сгенерирован (нажмите «🎨 Перегенерировать Арт»)</i>'
     prompt_snippet = sample_prompt[:300] + "..." if len(sample_prompt) > 300 else sample_prompt
 
     lines.append("\n──────────────────────")
@@ -188,12 +219,14 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
         for i in range(0, len(retry_buttons), 2):
             rows.append(retry_buttons[i:i+2])
 
-    action_row = [
-        _btn("🎨 Перегенерировать Арт", f"admin:content:regen_art:{post.id}"),
+    art_row = [_btn("🎨 Перегенерировать Арт", f"admin:content:regen_art:{post.id}")]
+    if sample_url and sample_url.startswith("http"):
+        art_row.append(InlineKeyboardButton(text="🖼 Открыть арт", url=sample_url))
+    rows.append(art_row)
+    rows.append([
         _btn("🔄 Полный AI Реген", f"admin:content:regen:{post.id}"),
-    ]
-    rows.append(action_row)
-    rows.append([_btn("🖼 Свой URL / Фото", f"admin:content:set_img:{post.id}")])
+        _btn("🖼 Свой URL / Фото", f"admin:content:set_img:{post.id}"),
+    ])
 
     if post.status in [PostStatus.DRAFT.value, PostStatus.SCHEDULED.value, PostStatus.FAILED.value]:
         rows.append([
@@ -773,13 +806,25 @@ async def content_regenerate_art_callback(callback: CallbackQuery) -> None:
                 apply_overlay=True,
             )
 
-            if img_res.is_success and (img_res.image_url or img_res.local_path):
-                final_img = img_res.image_url or img_res.local_path
-                for var in post.variants:
-                    await social.update_variant_image(session, var.id, final_img, concept.final_prompt)
-            else:
-                await callback.answer(f"Ошибка генератора: {img_res.error_message[:100]}", show_alert=True)
+            if not (img_res.is_success and (img_res.image_url or img_res.local_path)):
+                err_msg = img_res.error_message or "Не удалось сгенерировать изображение."
+                logger.warning(f"Failed to generate art for post {post_id}: {err_msg}")
+                if callback.message:
+                    import html
+                    await callback.message.edit_text(
+                        f"⚠️ <b>Ошибка генерации изображения для поста #{post_id}:</b>\n\n"
+                        f"<code>{html.escape(err_msg[:300])}</code>\n\n"
+                        "<i>Убедитесь, что провайдер (Cloudflare Workers AI / Gemini) настроен и ключи заданы в настройках.</i>",
+                        reply_markup=_menu([
+                            [_btn("🔄 Попробовать снова", f"admin:content:regen_art:{post_id}")],
+                            [_btn("🔙 К посту", f"admin:content:post:{post_id}")],
+                        ])
+                    )
                 return
+
+            final_img = img_res.image_url or img_res.local_path
+            for var in post.variants:
+                await social.update_variant_image(session, var.id, final_img, concept.final_prompt)
 
         payload = await _post_preview_payload(post_id)
         if payload and callback.message:
