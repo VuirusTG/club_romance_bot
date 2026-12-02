@@ -29,7 +29,14 @@ async def search_callback(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.message(F.text)
+def _has_search_state(message: Message) -> bool:
+    if not message.from_user:
+        return False
+    state = state_storage.get(message.from_user.id)
+    return bool(state and state.name == "search")
+
+
+@router.message(F.text, _has_search_state)
 async def text_state_handler(message: Message) -> None:
     if not message.from_user or not message.text or message.text.startswith("/"):
         return

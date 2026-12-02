@@ -29,6 +29,13 @@ AsyncSessionFactory = async_sessionmaker(engine, expire_on_commit=False)
 @event.listens_for(engine.sync_engine, "connect")
 def _enable_sqlite_foreign_keys(dbapi_connection, _) -> None:
     if "sqlite" in db_url:
+        # Register Unicode-aware LOWER/UPPER so Cyrillic case-insensitive search works in SQLite
+        dbapi_connection.create_function(
+            "LOWER", 1, lambda val: val.lower() if isinstance(val, str) else val
+        )
+        dbapi_connection.create_function(
+            "UPPER", 1, lambda val: val.upper() if isinstance(val, str) else val
+        )
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()

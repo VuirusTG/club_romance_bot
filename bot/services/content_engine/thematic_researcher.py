@@ -128,7 +128,7 @@ class ThematicResearcher:
 
             lore_data = ThematicLoreData(
                 title=story_title,
-                genre=genre,
+                genre="",
                 synopsis=synopsis,
                 tagline=tagline,
                 characters=characters[:12],

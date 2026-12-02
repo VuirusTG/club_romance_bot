@@ -1,7 +1,15 @@
 from datetime import datetime, timezone
+import html
 import logging
+import os
+import re
+import time
+import uuid
+
 from aiogram import F, Router
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.config import get_settings
 from bot.database.database import AsyncSessionFactory
@@ -9,7 +17,9 @@ from bot.database.models import Story
 from bot.database.repositories import content, social
 from bot.handlers.common import ensure_user_from_callback, ensure_user_from_message
 from bot.services.content_engine.ai_generator import ContentAIEngine
+from bot.services.content_engine.art_director import ArtDirector
 from bot.services.content_engine.content_strategist import ContentStrategist, TopicSignalCandidate
+from bot.services.content_engine.image_providers import upload_image_to_cdn
 from bot.services.content_engine.publishers import (
     InstagramPublisher,
     TelegramPublisher,
@@ -17,6 +27,7 @@ from bot.services.content_engine.publishers import (
     VkPublisher,
 )
 from bot.services.content_engine.scheduler import dispatch_post, get_platform_publishers
+from bot.services.content_engine.text_overlay import overlay_post_typography
 from bot.services.content_engine.topic_generator import AutoContentSuggester, TopicIdea
 from bot.services.content_engine.types import PostStatus, SocialPlatform, VariantStatus
 from bot.states.states import state_storage
@@ -29,10 +40,20 @@ settings = get_settings()
 ai_engine = ContentAIEngine()
 _cached_ideas: dict[str, TopicIdea] = {}
 _cached_signals: dict[str, TopicSignalCandidate] = {}
+_cached_generated_images: dict[str, dict[str, str]] = {}
 
 
 def _is_admin(user_id: int | None) -> bool:
     return bool(user_id and user_id in settings.admin_id_set)
+
+
+def _has_content_state(message: Message) -> bool:
+    if not message.from_user or not _is_admin(message.from_user.id):
+        return False
+    if message.text and message.text.startswith("/"):
+        return False
+    state = state_storage.get(message.from_user.id)
+    return bool(state and state.name.startswith("content_"))
 
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
@@ -45,6 +66,44 @@ def _menu(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
 
 async def _deny(callback: CallbackQuery) -> None:
     await callback.answer("Недостаточно прав.", show_alert=True)
+
+
+async def _safe_edit_text(
+    message: Message | None,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    if not message:
+        return
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
+def _strip_html_tags(raw: str) -> str:
+    cleaned = re.sub(r"<[^>]+>", "", raw or "")
+    return html.unescape(cleaned).strip()
+
+
+def _classify_image_ref(image_ref: str | None) -> tuple[str, str] | None:
+    """Classifies an image reference into ('url' | 'file' | 'file_id' | 'missing', value)."""
+    if not image_ref:
+        return None
+    ref = image_ref.strip()
+    if not ref:
+        return None
+    if ref.startswith("http://") or ref.startswith("https://"):
+        return ("url", ref)
+    abs_path = os.path.abspath(ref)
+    if os.path.isfile(abs_path):
+        return ("file", abs_path)
+    # Local file path that no longer exists on disk (e.g. after ephemeral restart)
+    if "/" in ref or "\\" in ref or ref.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+        return ("missing", ref)
+    # Telegram file_id (no path separators or file extensions)
+    return ("file_id", ref)
 
 
 # --- Keyboards ---
@@ -65,6 +124,7 @@ async def _content_home_payload() -> tuple[str, InlineKeyboardMarkup]:
     kb = _menu([
         [_btn("🔥 Стратег Трендов (AI Signals)", "admin:content:trends")],
         [_btn("✨ Автопилот тем из базы", "admin:content:auto_ideas")],
+        [_btn("🎨 Сгенерировать фото (AI)", "admin:content:gen_image")],
         [_btn("💡 Создать по теме (1 шаг)", "admin:content:smart_create"), _btn("🛠 По шагам", "admin:content:create")],
         [_btn(f"📝 Черновики ({overview['drafts']})", f"admin:content:list:{PostStatus.DRAFT.value}:1"), _btn(f"📅 Запланированные ({overview['scheduled']})", f"admin:content:list:{PostStatus.SCHEDULED.value}:1")],
         [_btn(f"✅ Опубликованные ({overview['published']})", f"admin:content:list:{PostStatus.PUBLISHED.value}:1"), _btn(f"❌ Ошибки ({overview['failed']})", f"admin:content:list:{PostStatus.FAILED.value}:1")],
@@ -107,33 +167,24 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
 
 
 
-async def _send_art_preview(message: Message, post_id: int) -> None:
+async def _send_art_preview(message: Message, post_id: int) -> bool:
     try:
         async with AsyncSessionFactory() as session:
             post = await social.get_post_with_variants(session, post_id)
             if not post:
-                return
+                return False
             sample_prompt = next((v.image_prompt for v in post.variants if v.image_prompt), "")
             sample_url = next((v.image_url for v in post.variants if v.image_url), None)
-            if not sample_url:
-                return
+            classified = _classify_image_ref(sample_url)
+            if not classified:
+                return False
 
-        import html
-        import os
-        from aiogram.types import FSInputFile
-        from aiogram.enums import ParseMode
+        kind, resolved_val = classified
+        if kind == "missing":
+            logger.warning(f"Local art file is missing for post {post_id}: {resolved_val}")
+            return False
 
-        photo_val = None
-        if sample_url.startswith("http://") or sample_url.startswith("https://"):
-            photo_val = sample_url
-        else:
-            abs_path = os.path.abspath(sample_url)
-            if os.path.isfile(abs_path):
-                photo_val = FSInputFile(abs_path)
-
-        if not photo_val:
-            logger.warning(f"No valid photo file or URL found to send art preview for post {post_id}: {sample_url}")
-            return
+        photo_val: str | FSInputFile = FSInputFile(resolved_val) if kind == "file" else resolved_val
 
         escaped_prompt = html.escape(sample_prompt[:180]) if sample_prompt else ""
         caption = f"🎨 <b>Арт для поста #{post_id}</b>"
@@ -154,8 +205,10 @@ async def _send_art_preview(message: Message, post_id: int) -> None:
                 caption=caption,
                 parse_mode=ParseMode.HTML,
             )
+        return True
     except Exception as pe:
         logger.warning(f"Could not send art preview photo for post {post_id}: {pe}")
+        return False
 
 
 async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
@@ -164,12 +217,12 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
     if not post:
         return None
 
-    story_info = f" • Новелла: «{post.target_story.title}»" if post.target_story else ""
+    story_info = f" • Новелла: «{html.escape(post.target_story.title)}»" if post.target_story else ""
     sched_info = f"\n⏰ Запланирован на: <b>{post.scheduled_at.strftime('%Y-%m-%d %H:%M UTC')}</b>" if post.scheduled_at else ""
 
     lines = [
-        f"📄 <b>Пост #{post.id}: {post.topic}</b>{story_info}",
-        f"Статус: <b>{post.status}</b>{sched_info}",
+        f"📄 <b>Пост #{post.id}: {html.escape(post.topic)}</b>{story_info}",
+        f"Статус: <b>{html.escape(post.status)}</b>{sched_info}",
         "──────────────────────",
     ]
 
@@ -179,13 +232,13 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
     for v in post.variants:
         status_icon = "✅" if v.status == VariantStatus.PUBLISHED.value else ("❌" if v.status == VariantStatus.FAILED.value else "📝")
         plat_title = v.platform.upper()
-        # Preview snippet so that all 4 platform texts fit comfortably within Telegram limit (4096)
-        text_preview = v.text.strip()
+        # Strip HTML tags before truncating so preview never breaks Telegram HTML entity parsing
+        text_preview = _strip_html_tags(v.text)
         if len(text_preview) > 280:
             text_preview = text_preview[:277] + "..."
-        lines.append(f"\n{status_icon} <b>{plat_title}</b> ({v.status}):\n{text_preview}")
+        lines.append(f"\n{status_icon} <b>{plat_title}</b> ({html.escape(v.status)}):\n{html.escape(text_preview)}")
         if v.error_message:
-            lines.append(f"⚠️ <i>Ошибка: {v.error_message}</i>")
+            lines.append(f"⚠️ <i>Ошибка: {html.escape(v.error_message[:200])}</i>")
 
         edit_buttons.append(_btn(f"✏️ {plat_title}", f"admin:content:edit_var:{v.id}"))
 
@@ -195,18 +248,28 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
     # Image Prompt & Generated Art
     sample_prompt = next((v.image_prompt for v in post.variants if v.image_prompt), "Не сформирован")
     sample_url = next((v.image_url for v in post.variants if v.image_url), None)
-    if sample_url and sample_url.startswith("http"):
-        image_url_info = f'\n🖼 <b>Арт:</b> <a href="{sample_url}">Открыть сгенерированный арт</a>'
-    elif sample_url and os.path.exists(sample_url):
-        image_url_info = '\n🖼 <b>Арт:</b> <i>Сохранён локально и отправлен в чат фото-сообщением 📸</i>'
-    elif sample_url:
-        image_url_info = f'\n🖼 <b>Арт:</b> <code>{sample_url}</code>'
+    classified = _classify_image_ref(sample_url)
+    has_viewable_photo = False
+    if classified:
+        kind, resolved_val = classified
+        if kind == "url":
+            image_url_info = f'\n🖼 <b>Арт:</b> <a href="{html.escape(resolved_val)}">Открыть арт</a>'
+            has_viewable_photo = True
+        elif kind == "file":
+            image_url_info = '\n🖼 <b>Арт:</b> <i>Сохранён локально и прикреплён к посту 📸</i>'
+            has_viewable_photo = True
+        elif kind == "file_id":
+            image_url_info = '\n🖼 <b>Арт:</b> <i>Прикреплённое фото (Telegram) 📸</i>'
+            has_viewable_photo = True
+        else:
+            image_url_info = '\n🖼 <b>Арт:</b> <i>Локальный файл не найден (прикрепите заново или перегенерируйте)</i>'
     else:
         image_url_info = '\n🖼 <b>Арт:</b> <i>Не сгенерирован (нажмите «🎨 Перегенерировать Арт»)</i>'
+
     prompt_snippet = sample_prompt[:300] + "..." if len(sample_prompt) > 300 else sample_prompt
 
     lines.append("\n──────────────────────")
-    lines.append(f"🎨 <b>ПРОМПТ ДЛЯ АРТА:</b>\n<code>{prompt_snippet}</code>{image_url_info}")
+    lines.append(f"🎨 <b>ПРОМПТ ДЛЯ АРТА:</b>\n<code>{html.escape(prompt_snippet)}</code>{image_url_info}")
     lines.append("\n<i>💡 Нажмите кнопку с названием платформы ниже, чтобы просмотреть или отредактировать полный текст.</i>")
 
     rows: list[list[InlineKeyboardButton]] = []
@@ -220,9 +283,11 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
             rows.append(retry_buttons[i:i+2])
 
     art_row = [_btn("🎨 Перегенерировать Арт", f"admin:content:regen_art:{post.id}")]
-    if sample_url and sample_url.startswith("http"):
-        art_row.append(InlineKeyboardButton(text="🖼 Открыть арт", url=sample_url))
+    if has_viewable_photo:
+        art_row.append(_btn("👁 Показать фото", f"admin:content:show_art:{post.id}"))
     rows.append(art_row)
+    if classified and classified[0] == "url":
+        rows.append([InlineKeyboardButton(text="🖼 Открыть арт в браузере", url=classified[1])])
     rows.append([
         _btn("🔄 Полный AI Реген", f"admin:content:regen:{post.id}"),
         _btn("🖼 Свой URL / Фото", f"admin:content:set_img:{post.id}"),
@@ -254,9 +319,9 @@ async def content_home_callback(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
         await _deny(callback)
         return
+    state_storage.clear(callback.from_user.id)
     text, kb = await _content_home_payload()
-    if callback.message:
-        await callback.message.edit_text(text, reply_markup=kb)
+    await _safe_edit_text(callback.message, text, reply_markup=kb)
     await callback.answer()
 
 
@@ -376,16 +441,36 @@ async def content_view_post_callback(callback: CallbackQuery) -> None:
     payload = await _post_preview_payload(post_id)
     if payload and callback.message:
         text, kb = payload
-        await callback.message.edit_text(text, reply_markup=kb)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
     else:
         await callback.answer("Пост не найден.")
         return
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("admin:content:show_art:"))
+async def content_show_art_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    post_id = int(callback.data.split(":")[3])
+    if callback.message:
+        sent = await _send_art_preview(callback.message, post_id)
+        if sent:
+            await callback.answer("Фото отправлено в чат.")
+            return
+    await callback.answer("Прикреплённое фото недоступно.", show_alert=True)
+
+
 # --- Autopilot & Smart Post Creation ---
 
-async def _create_post_from_idea(session: AsyncSession, user_id: int, idea: TopicIdea) -> int:
+async def _create_post_from_idea(
+    session: AsyncSession,
+    user_id: int,
+    idea: TopicIdea,
+    preset_image_url: str | None = None,
+    preset_image_prompt: str | None = None,
+) -> int:
     story_id = None
     if idea.target_story:
         st_res = await session.execute(select(Story).where(Story.title == idea.target_story).limit(1))
@@ -399,6 +484,7 @@ async def _create_post_from_idea(session: AsyncSession, user_id: int, idea: Topi
         facts=idea.facts,
         cta=idea.cta,
         target_story=idea.target_story,
+        skip_image=bool(preset_image_url),
     )
 
     clean_source = idea.main_point
@@ -420,8 +506,8 @@ async def _create_post_from_idea(session: AsyncSession, user_id: int, idea: Topi
             post_id=post.id,
             platform=plat.value,
             text=v.text,
-            image_prompt=v.image_prompt,
-            image_url=v.image_url,
+            image_prompt=preset_image_prompt or v.image_prompt,
+            image_url=preset_image_url or v.image_url,
         )
 
     return post.id
@@ -433,8 +519,7 @@ async def content_trends_callback(callback: CallbackQuery) -> None:
         await _deny(callback)
         return
     await callback.answer("Анализирую сигналы трендов и обновлений...")
-    if callback.message:
-        await callback.message.edit_text("📡 Собираю сигналы из Telegram, VK и базы игры...")
+    await _safe_edit_text(callback.message, "📡 Собираю сигналы из Telegram, VK и базы игры...")
 
     try:
         async with AsyncSessionFactory() as session:
@@ -456,15 +541,14 @@ async def content_trends_callback(callback: CallbackQuery) -> None:
             "<i>(✅ — подтверждённые разработчиками факты, 💬 — трендовые темы обсуждений)</i>\n\n"
             "Выберите тему для генерации поста:"
         )
-        if callback.message:
-            await callback.message.edit_text(text, reply_markup=_menu(rows))
+        await _safe_edit_text(callback.message, text, reply_markup=_menu(rows))
     except Exception as e:
         logger.exception("Failed to analyze trend signals: %s", e)
-        if callback.message:
-            await callback.message.edit_text(
-                f"❌ <b>Ошибка сбора трендов:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
-            )
+        await _safe_edit_text(
+            callback.message,
+            f"❌ <b>Ошибка сбора трендов:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
+        )
 
 
 @router.callback_query(F.data.startswith("admin:content:pick_signal:"))
@@ -475,16 +559,28 @@ async def content_pick_signal_callback(callback: CallbackQuery) -> None:
     topic_id = callback.data.split(":")[3]
     candidate = _cached_signals.get(topic_id)
     if not candidate:
-        await callback.answer("Тема устарела, обновляю...", show_alert=True)
+        # Rebuild signal cache automatically (e.g., after bot restart)
+        try:
+            async with AsyncSessionFactory() as session:
+                fresh = await ContentStrategist.analyze_and_rank_topics(session, limit=10)
+            for c in fresh:
+                _cached_signals[c.topic_id] = c
+            candidate = _cached_signals.get(topic_id) or (fresh[0] if fresh else None)
+        except Exception as e:
+            logger.exception("Failed to rebuild trend signals cache: %s", e)
+            candidate = None
+
+    if not candidate:
+        await callback.answer("Не удалось загрузить тему, обновите список трендов.", show_alert=True)
         return
 
     await callback.answer("Создаю пост по тренду...")
-    if callback.message:
-        await callback.message.edit_text(
-            f"⏳ Создаю пост:\n<b>{candidate.title}</b>\n\n"
-            f"🎯 Цель: <i>{candidate.strategic_goal.upper()}</i> | Новелла: <i>{candidate.target_story}</i>\n"
-            "Генерирую тексты и арт..."
-        )
+    await _safe_edit_text(
+        callback.message,
+        f"⏳ Создаю пост:\n<b>{html.escape(candidate.title)}</b>\n\n"
+        f"🎯 Цель: <i>{html.escape(candidate.strategic_goal.upper())}</i> | Новелла: <i>{html.escape(candidate.target_story)}</i>\n"
+        "Генерирую тексты и арт...",
+    )
 
     try:
         async with AsyncSessionFactory() as session:
@@ -504,15 +600,15 @@ async def content_pick_signal_callback(callback: CallbackQuery) -> None:
         payload = await _post_preview_payload(post_id)
         if payload and callback.message:
             text, kb = payload
-            await callback.message.edit_text(text, reply_markup=kb)
+            await _safe_edit_text(callback.message, text, reply_markup=kb)
             await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed to generate post from signal %s: %s", topic_id, e)
-        if callback.message:
-            await callback.message.edit_text(
-                f"❌ <b>Ошибка генерации:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
-            )
+        await _safe_edit_text(
+            callback.message,
+            f"❌ <b>Ошибка генерации:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К трендам", "admin:content:trends")], [_btn("🔙 К контенту", "admin:content:home")]]),
+        )
 
 
 @router.callback_query(F.data == "admin:content:auto_ideas")
@@ -570,11 +666,11 @@ async def content_pick_idea_callback(callback: CallbackQuery) -> None:
             await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed to generate post from idea: %s", e)
-        if callback.message:
-            await callback.message.edit_text(
-                f"❌ <b>Ошибка при создании поста:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
-            )
+        await _safe_edit_text(
+            callback.message,
+            f"❌ <b>Ошибка при создании поста:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
+        )
 
 
 @router.callback_query(F.data == "admin:content:instant_random")
@@ -583,8 +679,7 @@ async def content_instant_random_callback(callback: CallbackQuery) -> None:
         await _deny(callback)
         return
     await callback.answer("Придумываю пост в 1 клик...")
-    if callback.message:
-        await callback.message.edit_text("🎲 Выбираю интересную тему из базы и генерирую посты...")
+    await _safe_edit_text(callback.message, "🎲 Выбираю интересную тему из базы и генерирую посты...")
 
     try:
         async with AsyncSessionFactory() as session:
@@ -594,15 +689,15 @@ async def content_instant_random_callback(callback: CallbackQuery) -> None:
         payload = await _post_preview_payload(post_id)
         if payload and callback.message:
             text, kb = payload
-            await callback.message.edit_text(text, reply_markup=kb)
+            await _safe_edit_text(callback.message, text, reply_markup=kb)
             await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed in instant random post: %s", e)
-        if callback.message:
-            await callback.message.edit_text(
-                f"❌ <b>Ошибка при создании поста:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
-            )
+        await _safe_edit_text(
+            callback.message,
+            f"❌ <b>Ошибка при создании поста:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
+        )
 
 
 @router.callback_query(F.data == "admin:content:smart_create")
@@ -733,13 +828,13 @@ async def content_edit_variant_prompt(callback: CallbackQuery) -> None:
         return
 
     state_storage.set(callback.from_user.id, "content_edit_variant_text", variant_id=variant_id, post_id=variant.post_id)
-    if callback.message:
-        await callback.message.edit_text(
-            f"✏️ <b>Редактирование версии для {variant.platform.upper()}</b> (Пост #{variant.post_id})\n\n"
-            f"Текущий текст:\n\n{variant.text}\n\n"
-            "Отправьте новый текст следующим сообщением в чат:",
-            reply_markup=_menu([[_btn("🔙 Отмена", f"admin:content:post:{variant.post_id}")]])
-        )
+    await _safe_edit_text(
+        callback.message,
+        f"✏️ <b>Редактирование версии для {variant.platform.upper()}</b> (Пост #{variant.post_id})\n\n"
+        f"Текущий текст:\n\n<code>{html.escape(variant.text[:3500])}</code>\n\n"
+        "Отправьте новый текст следующим сообщением в чат:",
+        reply_markup=_menu([[_btn("🔙 Отмена", f"admin:content:post:{variant.post_id}")]]),
+    )
     await callback.answer()
 
 
@@ -793,7 +888,6 @@ async def content_regenerate_art_callback(callback: CallbackQuery) -> None:
                     sample_text = v.text
                     break
 
-            from bot.services.content_engine.art_director import ArtDirector
             concept = ArtDirector.create_concept(
                 topic=post.topic,
                 text=sample_text,
@@ -809,17 +903,16 @@ async def content_regenerate_art_callback(callback: CallbackQuery) -> None:
             if not (img_res.is_success and (img_res.image_url or img_res.local_path)):
                 err_msg = img_res.error_message or "Не удалось сгенерировать изображение."
                 logger.warning(f"Failed to generate art for post {post_id}: {err_msg}")
-                if callback.message:
-                    import html
-                    await callback.message.edit_text(
-                        f"⚠️ <b>Ошибка генерации изображения для поста #{post_id}:</b>\n\n"
-                        f"<code>{html.escape(err_msg[:300])}</code>\n\n"
-                        "<i>Убедитесь, что провайдер (Cloudflare Workers AI / Gemini) настроен и ключи заданы в настройках.</i>",
-                        reply_markup=_menu([
-                            [_btn("🔄 Попробовать снова", f"admin:content:regen_art:{post_id}")],
-                            [_btn("🔙 К посту", f"admin:content:post:{post_id}")],
-                        ])
-                    )
+                await _safe_edit_text(
+                    callback.message,
+                    f"⚠️ <b>Ошибка генерации изображения для поста #{post_id}:</b>\n\n"
+                    f"<code>{html.escape(err_msg[:300])}</code>\n\n"
+                    "<i>Убедитесь, что провайдер (Cloudflare Workers AI / Gemini) настроен и ключи заданы в настройках.</i>",
+                    reply_markup=_menu([
+                        [_btn("🔄 Попробовать снова", f"admin:content:regen_art:{post_id}")],
+                        [_btn("🔙 К посту", f"admin:content:post:{post_id}")],
+                    ]),
+                )
                 return
 
             final_img = img_res.image_url or img_res.local_path
@@ -829,15 +922,15 @@ async def content_regenerate_art_callback(callback: CallbackQuery) -> None:
         payload = await _post_preview_payload(post_id)
         if payload and callback.message:
             text, kb = payload
-            await callback.message.edit_text(text, reply_markup=kb)
+            await _safe_edit_text(callback.message, text, reply_markup=kb)
             await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed to regenerate art for post %s: %s", post_id, e)
-        if callback.message:
-            await callback.message.edit_text(
-                f"❌ <b>Ошибка генерации арта:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]])
-            )
+        await _safe_edit_text(
+            callback.message,
+            f"❌ <b>Ошибка генерации арта:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]]),
+        )
 
 
 @router.callback_query(F.data.startswith("admin:content:regen:"))
@@ -872,16 +965,207 @@ async def content_regenerate_callback(callback: CallbackQuery) -> None:
             await _send_art_preview(callback.message, post_id)
     except Exception as e:
         logger.exception("Failed to regenerate post %s: %s", post_id, e)
+        await _safe_edit_text(
+            callback.message,
+            f"❌ <b>Ошибка при регенерации поста:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]]),
+        )
+
+
+# --- Standalone AI Image Generation ---
+
+def _build_standalone_image_kb(img_key: str, image_url: str | None = None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            _btn("🔄 Сгенерировать ещё", f"admin:content:regen_img:{img_key}"),
+            _btn("🏷 Добавить заголовок", f"admin:content:overlay_img:{img_key}"),
+        ],
+        [_btn("📝 Создать пост с этим фото", f"admin:content:post_from_img:{img_key}")],
+    ]
+    if image_url and image_url.startswith("http"):
+        rows.append([InlineKeyboardButton(text="🖼 Открыть в браузере", url=image_url)])
+    rows.append([_btn("🎨 Новый промпт", "admin:content:gen_image"), _btn("🔙 К контенту", "admin:content:home")])
+    return _menu(rows)
+
+
+async def _run_standalone_image_gen(query: str, apply_overlay: bool = False) -> tuple[str | None, str | None, str, str | None]:
+    """Generates an AI image from a free-form Russian or English prompt.
+
+    Returns (img_key, final_url_or_path, prompt_used, error_message).
+    """
+    has_cyrillic = bool(re.search(r"[а-яА-ЯёЁ]", query))
+    concept = ArtDirector.create_concept(topic=query, text=query)
+    if has_cyrillic:
+        prompt_to_use = concept.final_prompt
+    else:
+        prompt_to_use = (
+            f"{query.strip()}, vertical 4:5 visual novel romantic CG cutscene, "
+            "highly detailed digital painting, cinematic lighting, clean composition, no text, no watermark"
+        )
+
+    img_res = await ai_engine.generate_image(
+        prompt=prompt_to_use,
+        concept=concept if apply_overlay else None,
+        apply_overlay=apply_overlay,
+    )
+    if not (img_res.is_success and (img_res.image_url or img_res.local_path)):
+        return None, None, prompt_to_use, (img_res.error_message or "Не удалось сгенерировать изображение.")
+
+    final_img = img_res.image_url or img_res.local_path or ""
+    img_key = uuid.uuid4().hex[:10]
+    if len(_cached_generated_images) >= 50:
+        oldest_key = next(iter(_cached_generated_images))
+        _cached_generated_images.pop(oldest_key, None)
+
+    _cached_generated_images[img_key] = {
+        "query": query,
+        "prompt": prompt_to_use,
+        "image_url": final_img,
+        "local_path": img_res.local_path or "",
+        "story": concept.target_story or "",
+        "badge": concept.badge or "",
+        "headline": concept.headline or query[:35],
+    }
+    return img_key, final_img, prompt_to_use, None
+
+
+async def _send_generated_photo_result(
+    message: Message,
+    img_key: str,
+    final_img: str,
+    query: str,
+    prompt_used: str,
+) -> None:
+    classified = _classify_image_ref(final_img)
+    photo_val: str | FSInputFile = (
+        FSInputFile(classified[1]) if (classified and classified[0] == "file") else final_img
+    )
+    caption = (
+        f"🎨 <b>Сгенерированное фото</b>\n"
+        f"Запрос: <i>{html.escape(query[:120])}</i>\n"
+        f"<code>{html.escape(prompt_used[:180])}...</code>"
+    )
+    kb = _build_standalone_image_kb(img_key, final_img if final_img.startswith("http") else None)
+    await message.answer_photo(photo=photo_val, caption=caption, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data == "admin:content:gen_image")
+async def content_gen_image_start(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    state_storage.set(callback.from_user.id, "content_generate_image")
+    await _safe_edit_text(
+        callback.message,
+        "🎨 <b>Генерация фото / арта (AI)</b>\n\n"
+        "Опишите сцену, персонажа или историю на русском или английском:\n\n"
+        "<i>Примеры:</i>\n"
+        "• <code>Люцифер и Вики на балконе в лунном свете</code>\n"
+        "• <code>Амен в древнем египетском храме</code>\n"
+        "• <code>Романтическая сцена в Кали: Пламя Сансары</code>\n\n"
+        "Бот сгенерирует арт в стиле Клуба Романтики, а затем вы сможете сразу создать с ним пост!",
+        reply_markup=_menu([[_btn("❌ Отмена", "admin:content:home")]]),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:content:regen_img:"))
+async def content_regen_standalone_image(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    img_key = callback.data.split(":")[3]
+    cached = _cached_generated_images.get(img_key)
+    if not cached:
+        await callback.answer("Запрос устарел, введите новый промпт.", show_alert=True)
+        return
+    await callback.answer("Генерирую новый вариант...")
+    if not callback.message:
+        return
+    wait_msg = await callback.message.answer("🎨 Генерирую новый вариант фото...")
+    new_key, final_img, prompt_used, err = await _run_standalone_image_gen(cached["query"], apply_overlay=False)
+    if not new_key or not final_img:
+        await _safe_edit_text(
+            wait_msg,
+            f"⚠️ <b>Ошибка генерации фото:</b>\n<code>{html.escape((err or '')[:300])}</code>",
+            reply_markup=_menu([[_btn("🎨 Новый промпт", "admin:content:gen_image")], [_btn("🔙 К контенту", "admin:content:home")]]),
+        )
+        return
+    await wait_msg.delete()
+    await _send_generated_photo_result(callback.message, new_key, final_img, cached["query"], prompt_used)
+
+
+@router.callback_query(F.data.startswith("admin:content:overlay_img:"))
+async def content_overlay_standalone_image(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    img_key = callback.data.split(":")[3]
+    cached = _cached_generated_images.get(img_key)
+    if not cached or not cached.get("local_path") or not os.path.isfile(cached["local_path"]):
+        await callback.answer("Локальный исходник фото не найден.", show_alert=True)
+        return
+    await callback.answer("Накладываю заголовок...")
+    try:
+        out_path = cached["local_path"].rsplit(".", 1)[0] + "_overlay.jpg"
+        overlay_path = overlay_post_typography(
+            image_path=cached["local_path"],
+            output_path=out_path,
+            badge=cached.get("badge") or "✨ КЛУБ РОМАНТИКИ",
+            headline=cached.get("headline") or cached["query"][:35],
+            watermark="@rc_walkthrough_bot",
+        )
+        cdn_url = await upload_image_to_cdn(overlay_path)
+        final_img = cdn_url or overlay_path
+        new_key = uuid.uuid4().hex[:10]
+        _cached_generated_images[new_key] = {**cached, "image_url": final_img, "local_path": overlay_path}
         if callback.message:
-            await callback.message.edit_text(
-                f"❌ <b>Ошибка при регенерации поста:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]])
+            await _send_generated_photo_result(callback.message, new_key, final_img, cached["query"], cached["prompt"])
+    except Exception as e:
+        logger.exception("Overlay failed: %s", e)
+        await callback.answer(f"Ошибка наложения: {str(e)[:100]}", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("admin:content:post_from_img:"))
+async def content_post_from_standalone_image(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    img_key = callback.data.split(":")[3]
+    cached = _cached_generated_images.get(img_key)
+    if not cached:
+        await callback.answer("Данные фото устарели, сгенерируйте заново.", show_alert=True)
+        return
+    await callback.answer("Создаю пост с этим фото...")
+    if not callback.message:
+        return
+    wait_msg = await callback.message.answer("⏳ Создаю пост и прикрепляю сгенерированное фото...")
+    try:
+        async with AsyncSessionFactory() as session:
+            idea = await AutoContentSuggester.expand_user_query(session, cached["query"])
+            post_id = await _create_post_from_idea(
+                session,
+                callback.from_user.id,
+                idea,
+                preset_image_url=cached["image_url"],
+                preset_image_prompt=cached["prompt"],
             )
+        payload = await _post_preview_payload(post_id)
+        if payload:
+            text_p, kb_p = payload
+            await _safe_edit_text(wait_msg, text_p, reply_markup=kb_p)
+    except Exception as e:
+        logger.exception("Failed creating post from standalone image: %s", e)
+        await _safe_edit_text(
+            wait_msg,
+            f"❌ <b>Ошибка при создании поста:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
+        )
 
 
 # --- FSM Message Handler ---
 
-@router.message()
+@router.message(_has_content_state)
 async def content_fsm_message_handler(message: Message) -> None:
     if not message.from_user or not _is_admin(message.from_user.id):
         return
@@ -891,12 +1175,46 @@ async def content_fsm_message_handler(message: Message) -> None:
 
     text = (message.text or "").strip()
 
+    # Standalone image generation
+    if state.name == "content_generate_image":
+        if not text:
+            await message.answer("Пожалуйста, введите текстовое описание сцены или промпт.")
+            return
+        state_storage.clear(message.from_user.id)
+        wait_msg = await message.answer("🎨 Генерирую фото по вашему описанию, подождите 5–15 секунд...")
+        try:
+            img_key, final_img, prompt_used, err = await _run_standalone_image_gen(text, apply_overlay=False)
+            if not img_key or not final_img:
+                await _safe_edit_text(
+                    wait_msg,
+                    f"⚠️ <b>Ошибка генерации фото:</b>\n\n<code>{html.escape((err or '')[:300])}</code>\n\n"
+                    "<i>Проверьте настройки провайдера (Cloudflare Workers AI / Gemini) в .env.</i>",
+                    reply_markup=_menu([
+                        [_btn("🔄 Попробовать снова", "admin:content:gen_image")],
+                        [_btn("🔙 К контенту", "admin:content:home")],
+                    ]),
+                )
+                return
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
+            await _send_generated_photo_result(message, img_key, final_img, text, prompt_used)
+        except Exception as e:
+            logger.exception("Failed in content_generate_image: %s", e)
+            await _safe_edit_text(
+                wait_msg,
+                f"❌ <b>Ошибка генерации фото:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
+            )
+        return
+
     # Step 1: Topic
     if state.name == "content_create_topic":
         mode = state.data.get("mode", "manual")
         state_storage.set(message.from_user.id, "content_create_point", mode=mode, topic=text)
         await message.answer(
-            f"Тема: <b>{text}</b>\n\n"
+            f"Тема: <b>{html.escape(text)}</b>\n\n"
             "Шаг 2 из 4: Введите <b>Основную мысль</b> поста:\n"
             "(Например: <i>В некоторых сериях не обязательно покупать все платные выборы.</i>)",
             reply_markup=_menu([[_btn("❌ Отмена", "admin:content:home")]])
@@ -944,9 +1262,10 @@ async def content_fsm_message_handler(message: Message) -> None:
                 await _send_art_preview(wait_msg, post_id)
         except Exception as e:
             logger.exception("Failed in content_create_smart: %s", e)
-            await wait_msg.edit_text(
-                f"❌ <b>Ошибка при создании поста:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]])
+            await _safe_edit_text(
+                wait_msg,
+                f"❌ <b>Ошибка при создании поста:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
             )
         return
 
@@ -981,9 +1300,10 @@ async def content_fsm_message_handler(message: Message) -> None:
                 await _send_art_preview(wait_msg, post_id)
         except Exception as e:
             logger.exception("Failed in content_create_cta: %s", e)
-            await wait_msg.edit_text(
-                f"❌ <b>Ошибка при создании поста:</b>\n<code>{str(e)[:300]}</code>",
-                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]])
+            await _safe_edit_text(
+                wait_msg,
+                f"❌ <b>Ошибка при создании поста:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+                reply_markup=_menu([[_btn("🔙 К контенту", "admin:content:home")]]),
             )
         return
 
@@ -1004,13 +1324,28 @@ async def content_fsm_message_handler(message: Message) -> None:
     # Set image URL or photo
     if state.name == "content_set_image_url":
         post_id = int(state.data["post_id"])
-        image_url = None
-        if message.photo:
-            image_url = message.photo[-1].file_id
-        elif text.startswith("http"):
+        image_url: str | None = None
+        if message.photo or (message.document and (message.document.mime_type or "").startswith("image/")):
+            file_obj = message.photo[-1] if message.photo else message.document
+            file_id = file_obj.file_id
+            os.makedirs("data/generated_images", exist_ok=True)
+            local_path = os.path.join("data", "generated_images", f"custom_{post_id}_{int(time.time())}.jpg")
+            downloaded_ok = False
+            if message.bot:
+                try:
+                    await message.bot.download(file_obj, destination=local_path)
+                    downloaded_ok = os.path.isfile(local_path) and os.path.getsize(local_path) > 0
+                except Exception as dl_err:
+                    logger.warning(f"Failed to download attached Telegram photo for post {post_id}: {dl_err}")
+            if downloaded_ok:
+                cdn_url = await upload_image_to_cdn(local_path)
+                image_url = cdn_url or local_path
+            else:
+                image_url = file_id
+        elif text.startswith("http://") or text.startswith("https://"):
             image_url = text
         else:
-            await message.answer("Пожалуйста, отправьте корректный URL или фото.")
+            await message.answer("Пожалуйста, отправьте корректный URL (http/https) или фото.")
             return
 
         state_storage.clear(message.from_user.id)
@@ -1024,6 +1359,7 @@ async def content_fsm_message_handler(message: Message) -> None:
         if payload:
             text_p, kb_p = payload
             await message.answer(text_p, reply_markup=kb_p)
+            await _send_art_preview(message, post_id)
         return
 
     # Schedule datetime

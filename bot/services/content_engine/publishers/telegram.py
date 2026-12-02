@@ -53,16 +53,38 @@ class TelegramPublisher(BaseSocialPublisher):
             if variant.image_url:
                 import os
                 from aiogram.types import FSInputFile
-                if os.path.exists(variant.image_url):
-                    photo_val = FSInputFile(variant.image_url)
+                img_ref = variant.image_url.strip()
+                if img_ref.startswith("http://") or img_ref.startswith("https://"):
+                    photo_val = img_ref
+                elif os.path.isfile(os.path.abspath(img_ref)):
+                    photo_val = FSInputFile(os.path.abspath(img_ref))
+                elif "/" not in img_ref and "\\" not in img_ref:
+                    # Telegram file_id attached via bot chat
+                    photo_val = img_ref
                 else:
-                    photo_val = variant.image_url
-                msg = await self.bot.send_photo(
-                    chat_id=channel_id,
-                    photo=photo_val,
-                    caption=variant.text,
-                    parse_mode=ParseMode.HTML,
-                )
+                    photo_val = None
+
+                if photo_val is not None:
+                    if len(variant.text) <= 1024:
+                        msg = await self.bot.send_photo(
+                            chat_id=channel_id,
+                            photo=photo_val,
+                            caption=variant.text,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    else:
+                        await self.bot.send_photo(chat_id=channel_id, photo=photo_val)
+                        msg = await self.bot.send_message(
+                            chat_id=channel_id,
+                            text=variant.text,
+                            parse_mode=ParseMode.HTML,
+                        )
+                else:
+                    msg = await self.bot.send_message(
+                        chat_id=channel_id,
+                        text=variant.text,
+                        parse_mode=ParseMode.HTML,
+                    )
             else:
                 msg = await self.bot.send_message(
                     chat_id=channel_id,

@@ -158,6 +158,7 @@ class ContentAIEngine:
         facts: str = "",
         cta: str = "Полный гайд доступен в нашем Telegram-боте!",
         target_story: str = "",
+        skip_image: bool = False,
     ) -> AIGenerationResult:
         """Full pipeline: generates multi-platform text variants, builds Art Director concept, and renders matching art."""
         res: AIGenerationResult | None = None
@@ -194,19 +195,20 @@ class ContentAIEngine:
         )
         res.image_prompt = concept.final_prompt
 
-        # Generate matching image
-        try:
-            img_result = await self.generate_image(concept.final_prompt, concept=concept, apply_overlay=True)
-            if img_result.is_success and (img_result.image_url or img_result.local_path):
-                final_img = img_result.image_url or img_result.local_path
-                res.image_url = final_img
-                for var in res.variants.values():
-                    var.image_url = final_img
-                    var.image_prompt = concept.final_prompt
-            else:
-                logger.warning(f"Image generation was not successful: {img_result.error_message}")
-        except Exception as e:
-            logger.warning(f"Failed to generate auto image: {e}")
+        # Generate matching image unless caller already provides one
+        if not skip_image:
+            try:
+                img_result = await self.generate_image(concept.final_prompt, concept=concept, apply_overlay=True)
+                if img_result.is_success and (img_result.image_url or img_result.local_path):
+                    final_img = img_result.image_url or img_result.local_path
+                    res.image_url = final_img
+                    for var in res.variants.values():
+                        var.image_url = final_img
+                        var.image_prompt = concept.final_prompt
+                else:
+                    logger.warning(f"Image generation was not successful: {img_result.error_message}")
+            except Exception as e:
+                logger.warning(f"Failed to generate auto image: {e}")
 
         return res
 

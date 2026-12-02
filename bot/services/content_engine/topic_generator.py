@@ -130,8 +130,9 @@ class AutoContentSuggester:
         lower_query = clean_query.lower()
 
         # 1. Search for matching character
+        norm_query = lower_query.replace("ё", "е")
         char_query = select(Character).options(selectinload(Character.story)).where(
-            func.lower(Character.name).contains(lower_query)
+            func.replace(func.lower(Character.name), "ё", "е").contains(norm_query)
         ).limit(1)
         char_res = await session.execute(char_query)
         character = char_res.scalar_one_or_none()
@@ -142,7 +143,7 @@ class AutoContentSuggester:
 
         # 2. Search for matching story
         story_query = select(Story).where(
-            func.lower(Story.title).contains(lower_query)
+            func.replace(func.lower(Story.title), "ё", "е").contains(norm_query)
         ).limit(1)
         story_res = await session.execute(story_query)
         story = story_res.scalar_one_or_none()

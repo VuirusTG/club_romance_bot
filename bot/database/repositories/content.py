@@ -58,10 +58,16 @@ async def toggle_notifications(session: AsyncSession, user_id: int) -> bool:
     return user.notifications_enabled
 
 
+def _normalized_contains(column, query: str):
+    """Case-insensitive and ё/е-tolerant substring filter compatible with SQLite Unicode."""
+    norm_query = query.strip().lower().replace("ё", "е")
+    return func.replace(func.lower(column), "ё", "е").contains(norm_query, autoescape=True)
+
+
 async def list_stories(session: AsyncSession, page: int = 1, query: str | None = None) -> tuple[list[Story], int]:
     filters = [Story.is_published.is_(True)]
     if query:
-        filters.append(Story.title.ilike(f"%{query}%"))
+        filters.append(_normalized_contains(Story.title, query))
     total = await session.scalar(select(func.count(Story.id)).where(*filters))
     statement = (
         select(Story)
@@ -330,25 +336,56 @@ async def save_progress(session: AsyncSession, user_id: int, story_id: int, seas
 
 
 async def global_search(session: AsyncSession, query: str) -> dict[str, list]:
-    like_query = f"%{query}%"
     stories = list(
-        (await session.scalars(select(Story).where(Story.is_published.is_(True), Story.title.ilike(like_query)).limit(5))).all()
+        (
+            await session.scalars(
+                select(Story)
+                .where(Story.is_published.is_(True), _normalized_contains(Story.title, query))
+                .order_by(Story.title)
+                .limit(5)
+            )
+        ).all()
     )
-    characters = list((await session.scalars(select(Character).where(Character.name.ilike(like_query)).limit(5))).all())
+    characters = list(
+        (
+            await session.scalars(
+                select(Character)
+                .options(selectinload(Character.story))
+                .where(_normalized_contains(Character.name, query))
+                .order_by(Character.name)
+                .limit(5)
+            )
+        ).all()
+    )
     episodes = list(
         (
             await session.scalars(
-                select(Episode).where(
+                select(Episode)
+                .where(
                     Episode.is_published.is_(True),
-                    or_(Episode.title.ilike(like_query), Episode.summary.ilike(like_query), Episode.guide_intro.ilike(like_query)),
-                ).limit(5)
+                    or_(
+                        _normalized_contains(Episode.title, query),
+                        _normalized_contains(Episode.summary, query),
+                        _normalized_contains(Episode.guide_intro, query),
+                    ),
+                )
+                .limit(5)
             )
         ).all()
     )
     choices = list(
         (
             await session.scalars(
-                select(Choice).where(or_(Choice.text.ilike(like_query), Choice.consequence.ilike(like_query), Choice.tags.ilike(like_query))).limit(5)
+                select(Choice)
+                .where(
+                    or_(
+                        _normalized_contains(Choice.scene_title, query),
+                        _normalized_contains(Choice.text, query),
+                        _normalized_contains(Choice.consequence, query),
+                        _normalized_contains(Choice.tags, query),
+                    )
+                )
+                .limit(5)
             )
         ).all()
     )

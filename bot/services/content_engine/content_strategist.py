@@ -12,14 +12,14 @@ Provides structured ranking, freshness score, verification status, and strategic
 
 from __future__ import annotations
 
+import html
 import logging
 import re
-import urllib.request
-import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+import aiohttp
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -116,65 +116,81 @@ class ContentStrategist:
         except Exception as e:
             logger.warning(f"Error collecting db stats signals: {e}")
 
-        # 3. Public Telegram Channels (Safe, non-authenticated web preview parser)
+        # 3. Public Telegram Channels (Safe async web preview parser)
         tg_channels = ["rc_official", "official_romanceclub"]
-        for ch in tg_channels:
-            try:
-                url = f"https://t.me/s/{ch}"
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                # Short timeout so it never blocks
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    if resp.status == 200:
-                        html = resp.read().decode("utf-8", errors="ignore")
-                        # Extract recent message texts
-                        matches = re.findall(r'<div class="tgme_widget_message_text[^"]*">(.*?)</div>', html, re.DOTALL)
-                        for m in matches[-3:]:
-                            clean_text = re.sub(r"<[^>]+>", " ", m).strip()
-                            clean_text = " ".join(clean_text.split())
-                            if len(clean_text) > 30:
-                                title_candidate = clean_text[:80] + "..."
-                                sig = TrendSignal(
-                                    source_name=f"telegram_public_@{ch}",
-                                    source_url=url,
-                                    title=title_candidate,
-                                    raw_content=clean_text[:400],
-                                    observed_at=datetime.now(timezone.utc),
-                                    is_verified=True,
-                                    engagement_metric="public tg post",
-                                )
-                                signals.append(sig)
-            except Exception as e:
-                logger.debug(f"Public telegram preview fetch skipped ({ch}): {e}")
+        timeout = aiohttp.ClientTimeout(total=4)
+        async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}) as http_session:
+            for ch in tg_channels:
+                try:
+                    url = f"https://t.me/s/{ch}"
+                    async with http_session.get(url) as resp:
+                        if resp.status == 200:
+                            page_html = await resp.text(errors="ignore")
+                            matches = re.findall(
+                                r'<div class="tgme_widget_message_text[^"]*">(.*?)</div>',
+                                page_html,
+                                re.DOTALL,
+                            )
+                            for m in matches[-3:]:
+                                raw_plain = re.sub(r"<[^>]+>", " ", m)
+                                clean_text = " ".join(html.unescape(raw_plain).split())
+                                if len(clean_text) > 30:
+                                    title_candidate = clean_text[:80].rstrip() + "..."
+                                    signals.append(
+                                        TrendSignal(
+                                            source_name=f"telegram_public_@{ch}",
+                                            source_url=url,
+                                            title=title_candidate,
+                                            raw_content=clean_text[:400],
+                                            observed_at=datetime.now(timezone.utc),
+                                            is_verified=True,
+                                            engagement_metric="public tg post",
+                                        )
+                                    )
+                except Exception as e:
+                    logger.debug(f"Public telegram preview fetch skipped ({ch}): {e}")
 
-        # 4. VK Public Community Wall (if user token or group token configured)
-        if settings.vk_access_token and settings.vk_group_id:
-            try:
-                vk_url = (
-                    f"https://api.vk.com/method/wall.get?owner_id=-{settings.vk_group_id}"
-                    f"&count=3&v=5.199&access_token={settings.vk_access_token}"
-                )
-                req = urllib.request.Request(vk_url, headers={"User-Agent": "RC-Bot/1.0"})
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    if resp.status == 200:
-                        vk_data = json.loads(resp.read().decode("utf-8"))
-                        items = vk_data.get("response", {}).get("items", [])
-                        for item in items:
-                            text_body = item.get("text", "").strip()
-                            if text_body:
-                                sig = TrendSignal(
-                                    source_name="vk_community_wall",
-                                    source_url=f"https://vk.com/wall-{settings.vk_group_id}_{item.get('id')}",
-                                    title=text_body[:80] + "...",
-                                    raw_content=text_body[:400],
-                                    observed_at=datetime.now(timezone.utc),
-                                    is_verified=True,
-                                    engagement_metric=f"likes: {item.get('likes', {}).get('count', 0)}",
-                                )
-                                signals.append(sig)
-            except Exception as e:
-                logger.debug(f"VK wall signals skipped: {e}")
+            # 4. VK Public Community Wall (if user token or group token configured)
+            if settings.vk_access_token and settings.vk_group_id:
+                try:
+                    vk_gid = settings.vk_group_id.strip().lstrip("-")
+                    vk_url = "https://api.vk.com/method/wall.get"
+                    vk_params = {
+                        "owner_id": f"-{vk_gid}",
+                        "count": "3",
+                        "v": "5.199",
+                        "access_token": settings.vk_access_token,
+                    }
+                    async with http_session.get(vk_url, params=vk_params) as resp:
+                        if resp.status == 200:
+                            vk_data = await resp.json(content_type=None)
+                            items = vk_data.get("response", {}).get("items", [])
+                            for item in items:
+                                text_body = " ".join(str(item.get("text", "")).split())
+                                if len(text_body) > 20:
+                                    signals.append(
+                                        TrendSignal(
+                                            source_name="vk_community_wall",
+                                            source_url=f"https://vk.com/wall-{vk_gid}_{item.get('id')}",
+                                            title=text_body[:80].rstrip() + "...",
+                                            raw_content=text_body[:400],
+                                            observed_at=datetime.now(timezone.utc),
+                                            is_verified=True,
+                                            engagement_metric=f"likes: {item.get('likes', {}).get('count', 0)}",
+                                        )
+                                    )
+                except Exception as e:
+                    logger.debug(f"VK wall signals skipped: {e}")
 
         return signals
+
+    @classmethod
+    def _detect_story_from_text(cls, text: str) -> str:
+        low = text.lower()
+        for story_title in LORE_DATABASE:
+            if story_title.lower() in low:
+                return story_title
+        return "Клуб Романтики"
 
     @classmethod
     async def analyze_and_rank_topics(
@@ -194,8 +210,8 @@ class ContentStrategist:
             candidates.append(TopicSignalCandidate(
                 topic_id="news_update_latest",
                 title=latest.title,
-                main_point="Главные детали и даты свежего обновления новелл Клуба Романтики.",
-                target_story="Секрет Небес 2",
+                main_point=latest.raw_content or "Главные детали и даты свежего обновления новелл Клуба Романтики.",
+                target_story=cls._detect_story_from_text(latest.raw_content or latest.title),
                 content_type="news",
                 strategic_goal="reach",
                 freshness_score=0.98,
@@ -206,7 +222,29 @@ class ContentStrategist:
                 suggested_headline="Вышло новое обновление!",
             ))
 
-        # 2. Top Diamond Rush / Savings Candidates
+        # 2. Live Telegram / VK community trend signals (if fetched)
+        social_signals = [
+            s for s in signals
+            if s.source_name.startswith("telegram_public_") or s.source_name == "vk_community_wall"
+        ]
+        for idx, sig in enumerate(social_signals[:2], start=1):
+            detected_story = cls._detect_story_from_text(sig.raw_content or sig.title)
+            candidates.append(TopicSignalCandidate(
+                topic_id=f"social_trend_{idx}",
+                title=sig.title,
+                main_point=sig.raw_content,
+                target_story=detected_story,
+                content_type="news",
+                strategic_goal="reach",
+                freshness_score=0.95 - (idx * 0.02),
+                engagement_potential="high",
+                is_verified=sig.is_verified,
+                sources=[sig.source_name],
+                rationale="Актуальный инфоповод из публичной ленты сообщества.",
+                suggested_headline="Горячая новость!",
+            ))
+
+        # 3. Top Diamond Rush / Savings Candidates
         candidates.append(TopicSignalCandidate(
             topic_id="diamond_secret_sn2",
             title="Как пройти Секрет Небес: Реквием и сэкономить 10 000 💎",
@@ -222,7 +260,7 @@ class ContentStrategist:
             suggested_headline="Гайд по экономии алмазов",
         ))
 
-        # 3. Romance Route Focus (Песнь о Красном Ниле — Амен)
+        # 4. Romance Route Focus (Песнь о Красном Ниле — Амен)
         candidates.append(TopicSignalCandidate(
             topic_id="romance_amen_pokn",
             title="Ошибки в ветке с Аменом: как не завалить отношения в Египте",
@@ -238,7 +276,7 @@ class ContentStrategist:
             suggested_headline="Секреты ветки с Аменом",
         ))
 
-        # 4. Critical Plot Crossroads (Кали: Пламя Сансары)
+        # 5. Critical Plot Crossroads (Кали: Пламя Сансары)
         candidates.append(TopicSignalCandidate(
             topic_id="guide_crossroads_kali",
             title="Развилка «Гордость vs Достоинство» в Кали: Пламя Сансары",
@@ -254,7 +292,7 @@ class ContentStrategist:
             suggested_headline="Критический выбор сезона",
         ))
 
-        # 5. Interactive Question / Discussion Post
+        # 6. Interactive Question / Discussion Post
         candidates.append(TopicSignalCandidate(
             topic_id="interactive_favorite_battle",
             title="Битва фаворитов: Каин, Люцифер или Мальбонте — кто ваш выбор?",
