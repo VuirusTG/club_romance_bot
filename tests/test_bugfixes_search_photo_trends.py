@@ -269,3 +269,57 @@ def test_trends_pick_signal_recovers_empty_cache_and_handles_html():
             await social.delete_social_post(session, created_post_id[0])
 
     asyncio.run(_run())
+
+
+def test_image_router_skips_unconfigured_gemini_and_reports_missing_keys():
+    from bot.config import Settings
+    from bot.services.content_engine.image_providers import ImageGenerationRouter
+
+    async def _run():
+        # Case 1: No keys configured anywhere -> clear diagnostic message
+        s_empty = Settings(
+            image_provider="gemini",
+            gemini_api_key="",
+            image_api_key="",
+            cloudflare_api_token="",
+            cloudflare_account_id="",
+            kandinsky_api_key="",
+            kandinsky_secret_key="",
+        )
+        router_empty = ImageGenerationRouter(s_empty)
+        res_empty = await router_empty.generate_with_fallback("test prompt")
+        assert res_empty.is_success is False
+        assert "CLOUDFLARE_API_TOKEN" in (res_empty.error_message or "")
+        assert "GEMINI_API_KEY" in (res_empty.error_message or "")
+
+        # Case 2: image_provider='gemini' without key, but Cloudflare IS configured -> falls back to Cloudflare
+        s_cf = Settings(
+            image_provider="gemini",
+            gemini_api_key="",
+            image_api_key="",
+            cloudflare_api_token="cf_tok",
+            cloudflare_account_id="cf_acc",
+            kandinsky_api_key="",
+            kandinsky_secret_key="",
+        )
+        router_cf = ImageGenerationRouter(s_cf)
+        mock_cf_res = ImageGenerationResult(
+            image_url="https://iili.io/cf_ok.jpg",
+            local_path=None,
+            provider="cloudflare",
+            model="flux",
+            cost_usd=0.012,
+            width=768,
+            height=960,
+            mime_type="image/jpeg",
+            file_size_bytes=12345,
+            prompt_used="test prompt",
+            is_success=True,
+        )
+        with patch.object(router_cf.cloudflare_provider, "generate", AsyncMock(return_value=mock_cf_res)):
+            res_cf = await router_cf.generate_with_fallback("test prompt")
+            assert res_cf.is_success is True
+            assert res_cf.provider == "cloudflare"
+
+    asyncio.run(_run())
+

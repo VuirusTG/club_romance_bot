@@ -145,6 +145,13 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
     vk_icon = "🟢 подключён" if vk_pub.is_configured() else "🔴 не подключён"
     ig_icon = "🟢 подключён" if ig_pub.is_configured() else "🔴 не подключён"
     th_icon = "🟢 подключён" if th_pub.is_configured() else "🔴 не подключён"
+
+    img_router = ai_engine.image_router
+    cf_icon = "🟢 настроен" if img_router.cloudflare_provider.is_configured() else "🔴 нет ключей"
+    gem_icon = "🟢 настроен" if img_router.gemini_provider.is_configured() else "🔴 нет ключа"
+    kand_icon = "🟢 настроен" if img_router.kandinsky_provider.is_configured() else "🔴 нет ключей"
+    img_mode = html.escape(curr_settings.image_provider or "auto")
+
     dry_run_text = "⚠️ <b>ВКЛЮЧЁН (Безопасный режим)</b>" if curr_settings.social_publish_dry_run else "🟢 ВЫКЛЮЧЕН (Реальные публикации)"
     dry_run_btn_title = "🟢 Выключить Dry-Run (Боевой режим)" if curr_settings.social_publish_dry_run else "⚠️ Включить Dry-Run (Безопасный режим)"
 
@@ -154,6 +161,10 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
         f"• VK: {vk_icon}\n"
         f"• Instagram: {ig_icon}\n"
         f"• Threads: {th_icon}\n\n"
+        f"🎨 <b>AI-генерация фото</b> (режим: <code>{img_mode}</code>):\n"
+        f"• Cloudflare FLUX: {cf_icon}\n"
+        f"• Gemini Imagen: {gem_icon}\n"
+        f"• Kandinsky: {kand_icon}\n\n"
         f"🛡 Dry-Run: {dry_run_text}\n\n"
         "<i>Нажмите «Тест», чтобы отправить проверочное сообщение на подключенную площадку.</i>"
     )

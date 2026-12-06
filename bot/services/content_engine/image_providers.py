@@ -395,8 +395,10 @@ class CloudflareFluxProvider(ImageGenerationProvider):
         timeout_seconds: int = 120,
     ):
         settings = get_settings()
-        self.account_id = (account_id or settings.cloudflare_account_id or "").strip()
-        self.api_token = (api_token or settings.cloudflare_api_token or "").strip()
+        raw_acc = account_id if account_id is not None else settings.cloudflare_account_id
+        raw_tok = api_token if api_token is not None else settings.cloudflare_api_token
+        self.account_id = (raw_acc or "").strip()
+        self.api_token = (raw_tok or "").strip()
         self.model = model
         self.timeout_seconds = timeout_seconds
 
@@ -589,8 +591,10 @@ class KandinskyImageProvider(ImageGenerationProvider):
         timeout_seconds: int = 120,
     ):
         settings = get_settings()
-        self.api_key = (api_key or settings.kandinsky_api_key or "").strip()
-        self.secret_key = (secret_key or settings.kandinsky_secret_key or "").strip()
+        raw_key = api_key if api_key is not None else settings.kandinsky_api_key
+        raw_sec = secret_key if secret_key is not None else settings.kandinsky_secret_key
+        self.api_key = (raw_key or "").strip()
+        self.secret_key = (raw_sec or "").strip()
         self.timeout_seconds = timeout_seconds
 
     @property
@@ -748,12 +752,33 @@ class ImageGenerationRouter:
             )
 
         candidate_providers: list[ImageGenerationProvider] = []
-        candidate_providers.append(preferred)
+        if preferred.is_configured():
+            candidate_providers.append(preferred)
 
-        # Fallbacks in order
-        for p in [self.gemini_provider, self.cloudflare_provider, self.kandinsky_provider]:
+        # Fallbacks in order (automatically skip unconfigured providers)
+        for p in [self.cloudflare_provider, self.gemini_provider, self.kandinsky_provider]:
             if p.provider_name != preferred.provider_name and p.is_configured():
                 candidate_providers.append(p)
+
+        if not candidate_providers:
+            return ImageGenerationResult(
+                image_url=None,
+                local_path=None,
+                provider="none",
+                model="none",
+                cost_usd=0.0,
+                width=0,
+                height=0,
+                mime_type="",
+                file_size_bytes=0,
+                prompt_used=prompt,
+                is_success=False,
+                error_message=(
+                    "Не настроен ни один AI-провайдер генерации изображений. "
+                    "Укажите CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (и IMAGE_PROVIDER=cloudflare) "
+                    "или GEMINI_API_KEY в переменных окружения (.env / Render Environment)."
+                ),
+            )
 
         last_result: ImageGenerationResult | None = None
 
