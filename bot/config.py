@@ -49,6 +49,14 @@ class Settings(BaseSettings):
     cloudflare_image_model: str = "@cf/black-forest-labs/flux-1-schnell"
     social_publish_dry_run: bool = True
 
+    # Auto-Sync & Official News Monitor
+    auto_sync_enabled: bool = True
+    guides_sync_interval_minutes: int = 360
+    news_check_interval_minutes: int = 30
+    notify_subscribers_on_guide_update: bool = True
+    notify_users_on_official_news: bool = True
+    notify_admins_on_sync_changes: bool = True
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @property

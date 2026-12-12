@@ -345,3 +345,16 @@ class ImageGenerationLog(Base, TimestampMixin):
     evaluation_result_json: Mapped[str | None] = mapped_column(Text)
 
 
+class SyncSourceState(Base, TimestampMixin):
+    __tablename__ = "sync_source_states"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_key: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    source_url: Mapped[str] = mapped_column(String(500))
+    story_id: Mapped[int | None] = mapped_column(ForeignKey("stories.id", ondelete="SET NULL"), index=True)
+    content_hash: Mapped[str] = mapped_column(String(128), default="")
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_status: Mapped[str] = mapped_column(String(50), default="ok")
+
+

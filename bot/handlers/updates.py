@@ -1,4 +1,7 @@
+import html
+
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -14,30 +17,37 @@ def _updates_keyboard(posts) -> InlineKeyboardMarkup:
     rows = []
     for post in posts:
         if post.source_url:
-            rows.append([InlineKeyboardButton(text=f"🔗 Источник: {post.source_name or 'официально'}", url=post.source_url)])
+            rows.append([InlineKeyboardButton(text=f"🔗 Источник: {post.source_name or 'официально'}"[:48], url=post.source_url)])
     rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _updates_payload():
     async with AsyncSessionFactory() as session:
-        posts = await content.list_updates(session)
+        posts = await content.list_updates(session, limit=6)
     if not posts:
-        return "🆕 Обновления игры\n\nОфициальных новостей пока нет.", InlineKeyboardMarkup(
+        return "🆕 <b>Обновления игры</b>\n\nОфициальных новостей пока нет.", InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="🏠 Главное меню", callback_data="main")]]
         )
 
-    lines = ["🆕 Обновления игры «Клуб Романтики»", ""]
+    lines = ["🆕 <b>Обновления игры «Клуб Романтики»</b>", ""]
     for post in posts:
-        lines.append(f"📅 {post.created_at:%d.%m.%Y}")
+        lines.append(f"📅 <b>{post.created_at:%d.%m.%Y}</b>")
         if post.game_version:
-            lines.append(f"📱 Версия: {post.game_version}")
-        lines.append(f"📢 {post.title}")
-        lines.append(post.body)
+            lines.append(f"📱 Версия: <code>{html.escape(post.game_version)}</code>")
+        lines.append(f"📢 <b>{html.escape(post.title)}</b>")
+        body_snippet = (post.body or "").strip()
+        if len(body_snippet) > 450:
+            body_snippet = body_snippet[:447] + "..."
+        if body_snippet:
+            lines.append(html.escape(body_snippet))
         if post.source_name:
-            lines.append(f"Источник: {post.source_name}")
+            lines.append(f"<i>Источник: {html.escape(post.source_name)}</i>")
         lines.append("")
-    return "\n".join(lines).strip(), _updates_keyboard(posts)
+    text = "\n".join(lines).strip()
+    if len(text) > 3900:
+        text = text[:3890] + "\n..."
+    return text, _updates_keyboard(posts)
 
 
 @router.message(Command("updates"))
@@ -52,6 +62,10 @@ async def updates_callback(callback: CallbackQuery) -> None:
     await ensure_user_from_callback(callback)
     text, keyboard = await _updates_payload()
     if callback.message:
-        await callback.message.edit_text(text, reply_markup=keyboard)
+        try:
+            await callback.message.edit_text(text, reply_markup=keyboard)
+        except TelegramBadRequest as e:
+            if "message is not modified" not in str(e).lower():
+                raise
     await callback.answer()
 

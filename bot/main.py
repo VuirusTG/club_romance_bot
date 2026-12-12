@@ -112,13 +112,20 @@ async def main() -> None:
     logger.info("Club Romance bot started")
     from bot.database.database import AsyncSessionFactory
     from bot.services.content_engine.scheduler import SafeContentScheduler
+    from bot.services.content_sync import AutoSyncScheduler, set_active_sync_scheduler
 
     scheduler = SafeContentScheduler(session_factory=AsyncSessionFactory, bot=bot, poll_interval_seconds=30)
     scheduler.start()
 
+    sync_scheduler = AutoSyncScheduler(session_factory=AsyncSessionFactory, bot=bot)
+    set_active_sync_scheduler(sync_scheduler)
+    sync_scheduler.start()
+
     try:
         await dispatcher.start_polling(bot)
     finally:
+        await sync_scheduler.stop()
+        set_active_sync_scheduler(None)
         await scheduler.stop()
         if web_runner:
             await web_runner.cleanup()

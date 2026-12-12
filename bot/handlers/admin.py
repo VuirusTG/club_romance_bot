@@ -1,6 +1,8 @@
+import html
 import re
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import delete, func, select
@@ -96,7 +98,7 @@ def _admin_home_keyboard() -> InlineKeyboardMarkup:
         [
             [_btn("📚 Истории", "admin:stories:1"), _btn("➕ Новая история", "admin:add_story")],
             [_btn("📊 Статистика", "admin:stats"), _btn("📢 Рассылка", "admin:broadcast")],
-            [_btn("📱 Контент", "admin:content:home")],
+            [_btn("📱 Контент", "admin:content:home"), _btn("🔄 Автообновление", "admin:sync:home")],
             [_btn("🏠 Главное меню", "main")],
         ]
     )
@@ -327,6 +329,169 @@ async def admin_stats_callback(callback: CallbackQuery) -> None:
         f"🔔 Подписки: {stats['subscriptions']}"
     )
     await _safe_edit(callback, text, _menu([[_btn("🔙 Админ", "admin")]]))
+
+
+def _sync_home_payload() -> tuple[str, InlineKeyboardMarkup]:
+    from bot.services.content_sync import get_latest_sync_reports
+
+    curr = get_settings()
+    g_rep, n_rep = get_latest_sync_reports()
+    auto_label = "🟢 Включено" if curr.auto_sync_enabled else "🔴 Выключено"
+    toggle_label = "⏸ Выключить автообновление" if curr.auto_sync_enabled else "▶️ Включить автообновление"
+
+    if g_rep:
+        g_line = (
+            f"{g_rep.ran_at:%d.%m %H:%M UTC} — "
+            f"+{g_rep.stories_created} ист., +{g_rep.seasons_created} сез., "
+            f"+{g_rep.episodes_created} сер., +{g_rep.choices_added} выб."
+        )
+    else:
+        g_line = "ещё не выполнялось в этой сессии"
+
+    if n_rep:
+        n_line = f"{n_rep.ran_at:%d.%m %H:%M UTC} — новых новостей: {n_rep.new_updates_added}"
+    else:
+        n_line = "ещё не выполнялась в этой сессии"
+
+    text = (
+        "🔄 <b>Автообновление гайдов и новостей</b>\n\n"
+        f"• Режим автопроверки: <b>{auto_label}</b>\n"
+        f"• Интервал гайдов (GamesIsArt): каждые <b>{curr.guides_sync_interval_minutes} мин</b>\n"
+        f"• Интервал новостей (TG + App Store): каждые <b>{curr.news_check_interval_minutes} мин</b>\n\n"
+        f"📖 <b>Последняя синхр. гайдов:</b>\n<code>{html.escape(g_line)}</code>\n\n"
+        f"📰 <b>Последняя проверка новостей:</b>\n<code>{html.escape(n_line)}</code>"
+    )
+    kb = _menu([
+        [_btn("📖 Обновить гайды сейчас", "admin:sync:guides")],
+        [_btn("🔎 Полная сверка всех гайдов", "admin:sync:guides_full")],
+        [_btn("📰 Проверить новости и обновы", "admin:sync:news")],
+        [_btn(toggle_label, "admin:sync:toggle")],
+        [_btn("🔙 Админ", "admin")],
+    ])
+    return text, kb
+
+
+@router.callback_query(F.data == "admin:sync:home")
+async def admin_sync_home_callback(callback: CallbackQuery) -> None:
+    if not await _require_admin_callback(callback):
+        return
+    text, kb = _sync_home_payload()
+    try:
+        await _safe_edit(callback, text, kb)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
+@router.callback_query(F.data == "admin:sync:toggle")
+async def admin_sync_toggle_callback(callback: CallbackQuery) -> None:
+    if not await _require_admin_callback(callback):
+        return
+    curr = get_settings()
+    curr.auto_sync_enabled = not curr.auto_sync_enabled
+    from bot.services.content_sync import AutoSyncScheduler, get_active_sync_scheduler, set_active_sync_scheduler
+
+    sched = get_active_sync_scheduler()
+    if curr.auto_sync_enabled:
+        if sched is None:
+            sched = AutoSyncScheduler(session_factory=AsyncSessionFactory, bot=callback.bot)
+            set_active_sync_scheduler(sched)
+        sched.start()
+        await callback.answer("Автообновление включено!", show_alert=True)
+    else:
+        if sched is not None:
+            await sched.stop()
+        await callback.answer("Автообновление приостановлено.", show_alert=True)
+
+    text, kb = _sync_home_payload()
+    if callback.message:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+
+
+@router.callback_query(F.data.in_({"admin:sync:guides", "admin:sync:guides_full"}))
+async def admin_sync_guides_callback(callback: CallbackQuery) -> None:
+    if not await _require_admin_callback(callback):
+        return
+    force = callback.data == "admin:sync:guides_full"
+    await callback.answer("Запускаю синхронизацию гайдов...")
+    if callback.message:
+        await callback.message.edit_text(
+            "⏳ <b>Проверяю каталог GamesIsArt и обновляю гайды...</b>\n"
+            "Это может занять 20–60 секунд, не закрывайте окно."
+        )
+
+    from bot.services.content_sync import ContentSyncService, record_manual_guides_report
+
+    rep = await ContentSyncService.sync_gamesisart_guides(
+        AsyncSessionFactory,
+        bot=callback.bot,
+        force_rescan=force,
+        notify_admins=False,
+    )
+    record_manual_guides_report(rep)
+
+    lines = [
+        "📖 <b>Синхронизация гайдов завершена</b>",
+        f"• Найдено историй в источнике: <b>{rep.discovered_urls}</b>",
+        f"• Проверено: <b>{rep.checked_stories}</b> (без изменений: {rep.skipped_unchanged})",
+        f"• Новых историй: <b>{rep.stories_created}</b>",
+        f"• Новых сезонов: <b>{rep.seasons_created}</b>",
+        f"• Новых серий: <b>{rep.episodes_created}</b>",
+        f"• Добавлено выборов: <b>{rep.choices_added}</b> (обновлено: {rep.choices_updated})",
+        f"• Время: {rep.duration_seconds} сек.",
+    ]
+    if rep.new_story_titles:
+        lines.append("\n🆕 <b>Новые истории:</b> " + ", ".join(html.escape(t) for t in rep.new_story_titles[:8]))
+    if rep.updated_stories:
+        upd_list = [f"{html.escape(st)} ({', '.join(eps[:4])})" for st, eps in list(rep.updated_stories.items())[:6]]
+        lines.append("\n✨ <b>Обновлены серии:</b>\n• " + "\n• ".join(upd_list))
+    if rep.errors:
+        lines.append(f"\n⚠️ Ошибок при загрузке: <b>{len(rep.errors)}</b>\n<code>{html.escape(rep.errors[0][:200])}</code>")
+
+    if callback.message:
+        await callback.message.edit_text(
+            "\n".join(lines),
+            reply_markup=_menu([[_btn("🔙 К автообновлению", "admin:sync:home")], [_btn("🏠 Админ", "admin")]]),
+        )
+
+
+@router.callback_query(F.data == "admin:sync:news")
+async def admin_sync_news_callback(callback: CallbackQuery) -> None:
+    if not await _require_admin_callback(callback):
+        return
+    await callback.answer("Проверяю официальные новости и App Store...")
+    if callback.message:
+        await callback.message.edit_text("⏳ <b>Проверяю официальные каналы и App Store...</b>")
+
+    from bot.services.content_sync import ContentSyncService, record_manual_news_report
+
+    rep = await ContentSyncService.check_official_news(
+        AsyncSessionFactory,
+        bot=callback.bot,
+        notify_admins=False,
+    )
+    record_manual_news_report(rep)
+
+    lines = [
+        "📰 <b>Проверка официальных новостей завершена</b>",
+        f"• Проверено источников: <b>{rep.sources_checked}</b>",
+        f"• Получено записей: <b>{rep.posts_fetched}</b>",
+        f"• Добавлено новых в раздел «Обновления»: <b>{rep.new_updates_added}</b>",
+        f"• Время: {rep.duration_seconds} сек.",
+    ]
+    if rep.new_titles:
+        lines.append("\n🆕 <b>Новые публикации:</b>\n• " + "\n• ".join(html.escape(t) for t in rep.new_titles[:6]))
+    if rep.errors:
+        lines.append(f"\n⚠️ Недоступно источников: <b>{len(rep.errors)}</b>\n<code>{html.escape('; '.join(rep.errors)[:250])}</code>")
+
+    if callback.message:
+        await callback.message.edit_text(
+            "\n".join(lines),
+            reply_markup=_menu([[_btn("🔙 К автообновлению", "admin:sync:home")], [_btn("🏠 Админ", "admin")]]),
+        )
 
 
 @router.callback_query(F.data.startswith("admin:stories:"))
