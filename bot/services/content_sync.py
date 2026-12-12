@@ -38,7 +38,13 @@ from bot.database.models import (
     UpdatePost,
     User,
 )
-from bot.services.notification_service import notify_story_subscribers
+from bot.services.news_processor import (
+    _truncate_at_sentence,
+    is_relevant_game_news,
+    polish_news_item,
+    summarize_news_deterministic,
+    translate_app_store_notes,
+)
 from scripts.gamesisart.discovery import (
     CATALOG_URL,
     discover_all_source_urls,
@@ -118,6 +124,7 @@ class FetchedNewsItem:
     source_url: str
     game_version: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    raw_text: str = ""
 
 
 @dataclass
@@ -255,7 +262,7 @@ def parse_telegram_channel_html(page_html: str, channel: str, source_name: str) 
         if not text_match:
             continue
         clean_text = _clean_tg_html_fragment(text_match.group(1))
-        if len(clean_text) < 40:
+        if not is_relevant_game_news(clean_text, source_name):
             continue
 
         post_match = re.search(r'data-post="([^"]+)"', wrap)
@@ -270,19 +277,19 @@ def parse_telegram_channel_html(page_html: str, channel: str, source_name: str) 
             except ValueError:
                 pass
 
-        first_line = clean_text.splitlines()[0].strip()
-        title = first_line[:117].rstrip() + "..." if len(first_line) > 120 else first_line
         ver_match = GAME_VERSION_RE.search(clean_text)
         game_version = ver_match.group(1) if ver_match else None
+        title, summary = summarize_news_deterministic(clean_text, source_name, game_version)
 
         items.append(
             FetchedNewsItem(
                 title=title,
-                body=clean_text[:1000],
+                body=summary,
                 source_name=source_name,
                 source_url=source_url,
                 game_version=game_version,
                 created_at=created_at.replace(tzinfo=None) if created_at.tzinfo else created_at,
+                raw_text=clean_text[:1500],
             )
         )
     return items
@@ -299,10 +306,7 @@ def parse_app_store_lookup_json(payload: dict[str, Any]) -> FetchedNewsItem | No
     if not version and not notes:
         return None
 
-    notes_ru = notes.replace(
-        "This update brings new episodes for:",
-        "В этом обновлении вышли новые серии для:",
-    )
+    notes_ru = translate_app_store_notes(notes)
     release_dt = datetime.now(timezone.utc)
     raw_date = str(app.get("currentVersionReleaseDate") or "").strip()
     if raw_date:
@@ -311,8 +315,8 @@ def parse_app_store_lookup_json(payload: dict[str, Any]) -> FetchedNewsItem | No
         except ValueError:
             pass
 
-    title = f"App Store: обновление {version} с новыми сериями" if version else "App Store: новое обновление игры"
-    body = notes_ru[:1000] if notes_ru else f"Вышла версия {version} в App Store."
+    title = f"📱 Обновление {version} в App Store" if version else "📱 Новое обновление в App Store"
+    body = _truncate_at_sentence(notes_ru, 1000) if notes_ru else f"Вышла версия {version} игры «Клуб Романтики» в App Store."
     source_url = str(app.get("trackViewUrl") or "https://apps.apple.com/us/app/romance-club-stories-i-play/id1300588558")
 
     return FetchedNewsItem(
@@ -322,6 +326,7 @@ def parse_app_store_lookup_json(payload: dict[str, Any]) -> FetchedNewsItem | No
         source_url=source_url,
         game_version=version or None,
         created_at=release_dt.replace(tzinfo=None) if release_dt.tzinfo else release_dt,
+        raw_text=notes_ru[:1500],
     )
 
 
@@ -630,22 +635,15 @@ class ContentSyncService:
 
                 await session.commit()
 
-            # 5. Send subscriber & admin notifications
-            if bot and do_notify_subs and subscriber_notifications:
-                async with session_factory() as session:
-                    for story_id, st_title, ep_labels in subscriber_notifications:
-                        eps_str = ", ".join(ep_labels[:8])
-                        if len(ep_labels) > 8:
-                            eps_str += f" и ещё {len(ep_labels) - 8}"
-                        msg = (
-                            f"🆕 <b>Обновление гайда: «{html_lib.escape(st_title)}»</b>\n\n"
-                            f"Добавлены новые серии: {html_lib.escape(eps_str)}.\n"
-                            "Откройте историю в боте, чтобы посмотреть прохождение!"
-                        )
-                        try:
-                            await notify_story_subscribers(bot, session, story_id, msg)
-                        except Exception as ne:
-                            logger.warning("Failed subscriber notification for story %s: %s", story_id, ne)
+            # 5. Send regular user & admin notifications
+            if bot and do_notify_subs and (report.new_story_titles or report.updated_stories):
+                await cls._notify_users_guide_updates(
+                    session_factory,
+                    bot,
+                    report.new_story_titles,
+                    report.updated_stories,
+                    exclude_admin_ids=do_notify_admins,
+                )
 
             if bot and do_notify_admins and report.has_changes:
                 await cls._notify_admins_guide_report(bot, report)
@@ -744,9 +742,20 @@ class ContentSyncService:
                     if title_low in existing_titles:
                         continue
 
+                    post_title = item.title
+                    post_body = item.body
+                    if not is_appstore and item.raw_text:
+                        post_title, post_body = await polish_news_item(
+                            item.raw_text,
+                            item.source_name,
+                            item.game_version,
+                        )
+                        if post_title.strip().lower() in existing_titles:
+                            continue
+
                     post = UpdatePost(
-                        title=item.title[:255],
-                        body=item.body,
+                        title=post_title[:255],
+                        body=post_body,
                         source_name=item.source_name[:255],
                         source_url=item.source_url[:500] if item.source_url else None,
                         game_version=item.game_version[:50] if item.game_version else None,
@@ -756,6 +765,7 @@ class ContentSyncService:
                     session.add(post)
                     newly_inserted.append(post)
                     existing_titles.add(title_low)
+                    existing_titles.add(post_title.strip().lower())
                     if item.source_url:
                         existing_urls.add(item.source_url)
                     if is_appstore and item.game_version:
@@ -780,6 +790,62 @@ class ContentSyncService:
         return report
 
     @staticmethod
+    def format_user_guides_notification(
+        new_story_titles: list[str],
+        updated_stories: dict[str, list[str]],
+    ) -> str:
+        """Formats concise regular-user guide notifications matching requested wording."""
+        lines: list[str] = []
+        if new_story_titles:
+            titles_str = ", ".join(html_lib.escape(t) for t in new_story_titles[:5])
+            if len(new_story_titles) > 5:
+                titles_str += f" и ещё {len(new_story_titles) - 5}"
+            lines.append(f"🆕 Добавлены новые истории <b>{titles_str}</b>")
+
+        updated_items = list(updated_stories.keys())
+        for st_title in updated_items[:15]:
+            lines.append(f"📖 Добавлены новые серии в историю <b>{html_lib.escape(st_title)}</b>")
+        if len(updated_items) > 15:
+            lines.append(f"…и ещё {len(updated_items) - 15} историй")
+
+        return "\n".join(lines).strip()
+
+    @classmethod
+    async def _notify_users_guide_updates(
+        cls,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot: Bot,
+        new_story_titles: list[str],
+        updated_stories: dict[str, list[str]],
+        *,
+        exclude_admin_ids: bool = True,
+    ) -> int:
+        text = cls.format_user_guides_notification(new_story_titles, updated_stories)
+        if not text:
+            return 0
+
+        settings = get_settings()
+        admin_ids = settings.admin_id_set if exclude_admin_ids else set()
+
+        async with session_factory() as session:
+            user_ids = list(
+                (await session.scalars(select(User.telegram_id).where(User.notifications_enabled.is_(True)))).all()
+            )
+        sent = 0
+        for tg_id in user_ids:
+            if tg_id in admin_ids:
+                continue
+            try:
+                await bot.send_message(tg_id, text)
+                sent += 1
+                await asyncio.sleep(0.05)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except TelegramAPIError:
+                continue
+        return sent
+
+    @staticmethod
     async def _notify_users_official_news(
         session_factory: async_sessionmaker[AsyncSession],
         bot: Bot,
@@ -789,10 +855,12 @@ class ContentSyncService:
         lines = ["🆕 <b>Официальные новости «Клуба Романтики»</b>", ""]
         for p in latest_posts:
             ver_badge = f" (v{html_lib.escape(p.game_version)})" if p.game_version else ""
-            lines.append(f"📢 <b>{html_lib.escape(p.title)}</b>{ver_badge}")
+            title_text = (p.title or "").strip()
+            lines.append(f"📢 <b>{html_lib.escape(title_text)}</b>{ver_badge}")
             snippet = (p.body or "").strip()
-            if len(snippet) > 320:
-                snippet = snippet[:317] + "..."
+            if title_text and snippet.lower().startswith(title_text.lower()):
+                snippet = snippet[len(title_text) :].lstrip(" .:-\n")
+            snippet = _truncate_at_sentence(snippet, max_len=280)
             if snippet:
                 lines.append(html_lib.escape(snippet))
             lines.append("")

@@ -11,9 +11,15 @@ from bot.handlers.admin import _admin_home_keyboard, _sync_home_payload
 from bot.handlers.updates import _updates_payload
 from bot.services.content_sync import (
     ContentSyncService,
+    GuideSyncReport,
     _fetch_story_pages_sync,
     parse_app_store_lookup_json,
     parse_telegram_channel_html,
+)
+from bot.services.news_processor import (
+    _truncate_at_sentence,
+    is_relevant_game_news,
+    summarize_news_deterministic,
 )
 
 
@@ -66,7 +72,7 @@ def test_parse_telegram_channel_html_and_app_store():
     })
     assert app_item is not None
     assert app_item.game_version == "1.0.60500"
-    assert "В этом обновлении вышли новые серии для:" in app_item.body
+    assert "Вышли новые серии в историях:" in app_item.body
 
 
 def test_guides_sync_adds_new_story_new_episodes_skips_unchanged_and_notifies(tmp_path):
@@ -165,7 +171,9 @@ def test_guides_sync_adds_new_story_new_episodes_skips_unchanged_and_notifies(tm
         assert rep1.choices_added == 3
         assert "Тестовая новелла" in rep1.updated_stories
         assert bot.send_message.await_count == 1
-        assert "Тестовая новелла" in bot.send_message.await_args.args[1]
+        user_msg = bot.send_message.await_args.args[1]
+        assert "Добавлены новые истории <b>Дева Чёрных вод</b>" in user_msg
+        assert "Добавлены новые серии в историю <b>Тестовая новелла</b>" in user_msg
 
         # Verify choices saved with scene_title
         async with session_factory() as session:
@@ -322,3 +330,81 @@ def test_admin_sync_keyboard_and_updates_html_safety():
     assert "admin:sync:guides" in sync_cbs
     assert "admin:sync:news" in sync_cbs
     assert "admin:sync:toggle" in sync_cbs
+
+
+def test_news_processor_filters_noise_and_avoids_duplication():
+    merch_post = (
+        "В преддверии новогодних праздников особенно приятно выбирать подарки для близких! "
+        "Коллекция акриловых фигурок «Кали — Пламя Сансары» пополнилась пятью персонажами."
+    )
+    fan_video = (
+        "Финал «Шифра Шекспира» стал для поклонников истории источником вдохновения для новых "
+        "творческих проектов! Сегодня делимся видео, над созданием которого работала команда игроков."
+    )
+    diamond_rush = (
+        "💎 Отличные новости для тех, кто строит планы на выходные! "
+        "В «Клубе Романтики» вновь объявляется Алмазная Лихорадка! "
+        "Событие продлится 48 часов, все платные выборы будут бесплатны."
+    )
+
+    assert is_relevant_game_news(merch_post, "Официальный TG") is False
+    assert is_relevant_game_news(fan_video, "Официальный TG") is False
+    assert is_relevant_game_news(diamond_rush, "Официальный TG") is True
+
+    title, summary = summarize_news_deterministic(diamond_rush, "Официальный TG")
+    assert "алмазная лихорадка" in title.lower()
+    assert not summary.lower().startswith(title.lower())
+    assert "48 часов" in summary
+
+    tg_noise_html = f"""
+    <div class="tgme_widget_message_wrap">
+      <div class="tgme_widget_message" data-post="official_romanceclub/101">
+        <div class="tgme_widget_message_text">{merch_post}</div>
+      </div>
+    </div>
+    <div class="tgme_widget_message_wrap">
+      <div class="tgme_widget_message" data-post="official_romanceclub/102">
+        <div class="tgme_widget_message_text">{diamond_rush}</div>
+      </div>
+    </div>
+    """
+    parsed = parse_telegram_channel_html(tg_noise_html, "official_romanceclub", "Официальный TG")
+    assert len(parsed) == 1
+    assert parsed[0].source_url == "https://t.me/official_romanceclub/102"
+
+    cut = _truncate_at_sentence("Первое предложение завершено. Второе очень длинное предложение продолжается здесь.", max_len=35)
+    assert cut == "Первое предложение завершено."
+
+
+def test_admin_guide_report_kept_detailed_while_user_format_is_simple(monkeypatch):
+    monkeypatch.setattr(
+        "bot.services.content_sync.get_settings",
+        lambda: MagicMock(admin_id_set={999001}),
+    )
+
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    report = GuideSyncReport(
+        stories_created=1,
+        seasons_created=2,
+        episodes_created=5,
+        choices_added=40,
+        choices_updated=3,
+        new_story_titles=["Дева Чёрных вод"],
+        updated_stories={"Шифр Шекспира": ["1.1", "1.2"]},
+    )
+
+    asyncio.run(ContentSyncService._notify_admins_guide_report(bot, report))
+    assert bot.send_message.await_count == 1
+    admin_msg = bot.send_message.await_args.args[1]
+    assert "Автообновление гайдов завершено" in admin_msg
+    assert "Новых выборов:" in admin_msg
+
+    user_msg = ContentSyncService.format_user_guides_notification(
+        report.new_story_titles,
+        report.updated_stories,
+    )
+    assert user_msg == (
+        "🆕 Добавлены новые истории <b>Дева Чёрных вод</b>\n"
+        "📖 Добавлены новые серии в историю <b>Шифр Шекспира</b>"
+    )
