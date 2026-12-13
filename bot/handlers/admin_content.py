@@ -1037,7 +1037,7 @@ async def _run_standalone_image_gen(query: str, apply_overlay: bool = False) -> 
         "local_path": img_res.local_path or "",
         "story": concept.target_story or "",
         "badge": concept.badge or "",
-        "headline": concept.headline or query[:35],
+        "headline": concept.headline or query[:75],
     }
     return img_key, final_img, prompt_to_use, None
 
@@ -1121,12 +1121,14 @@ async def content_overlay_standalone_image(callback: CallbackQuery) -> None:
     await callback.answer("Накладываю заголовок...")
     try:
         out_path = cached["local_path"].rsplit(".", 1)[0] + "_overlay.jpg"
+        curr_settings = get_settings()
+        watermark_val = (getattr(curr_settings, "image_watermark", None) or "").strip() or None
         overlay_path = overlay_post_typography(
             image_path=cached["local_path"],
             output_path=out_path,
             badge=cached.get("badge") or "✨ КЛУБ РОМАНТИКИ",
-            headline=cached.get("headline") or cached["query"][:35],
-            watermark="@rc_walkthrough_bot",
+            headline=cached.get("headline") or cached["query"][:75],
+            watermark=watermark_val,
         )
         cdn_url = await upload_image_to_cdn(overlay_path)
         final_img = cdn_url or overlay_path

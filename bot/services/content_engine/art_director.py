@@ -212,9 +212,15 @@ class ArtDirector:
             raw_topic = " ".join((topic or "").split())
             if raw_topic and raw_topic.lower() != story.lower():
                 clean_hl = raw_topic[:1].upper() + raw_topic[1:]
-                if len(clean_hl) > 42:
-                    clean_hl = clean_hl[:42].rsplit(" ", 1)[0].rstrip(",;:- ")
-                headline = clean_hl or f"Секреты истории"
+                if len(clean_hl) > 78:
+                    clean_hl = clean_hl[:78].rsplit(" ", 1)[0].rstrip(",;:- ")
+                    # Strip dangling prepositions if trimmed
+                    trailing_preps = {"в", "на", "по", "с", "к", "о", "и", "от", "до", "из", "для", "про"}
+                    parts = clean_hl.split()
+                    while len(parts) > 2 and parts[-1].lower() in trailing_preps:
+                        parts.pop()
+                    clean_hl = " ".join(parts)
+                headline = clean_hl or "Секреты истории"
             else:
                 headline = "Разбор сюжета и выборов"
             visual_concept = f"Atmospheric story scene set in {story} ({setting_desc})."

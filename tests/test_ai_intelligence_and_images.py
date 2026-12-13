@@ -353,3 +353,36 @@ def test_overlay_does_not_leak_prompt_or_watermark(tmp_path, monkeypatch):
 
     asyncio.run(_run())
 
+
+def test_long_headline_not_chopped_after_preposition(tmp_path):
+    concept = ArtDirector.create_concept(
+        topic="Ноябрьский интерактив: «Бинго» по новым главам",
+        text="Карточка заданий для игроков",
+        target_story="Клуб Романтики",
+    )
+    assert concept.headline == "Ноябрьский интерактив: «Бинго» по новым главам"
+    assert not concept.headline.endswith(" по")
+
+    # Even very long headlines > 78 chars strip trailing dangling prepositions cleanly
+    huge_concept = ArtDirector.create_concept(
+        topic="Очень длинное название темы специально для проверки обрезки слов на границе в конце строки и сюжета",
+        text="Описание",
+        target_story="Клуб Романтики",
+    )
+    assert len(huge_concept.headline) <= 78
+    assert not huge_concept.headline.endswith(" в")
+
+    # Overlay scales font down without slicing off lines
+    base = Image.new("RGB", (768, 960), color=(25, 25, 45))
+    in_path = str(tmp_path / "base_long.jpg")
+    out_path = str(tmp_path / "out_long.jpg")
+    base.save(in_path)
+    res_path = overlay_post_typography(
+        image_path=in_path,
+        output_path=out_path,
+        badge="✨ КЛУБ РОМАНТИКИ",
+        headline=concept.headline,
+    )
+    assert os.path.exists(res_path)
+    assert os.path.getsize(res_path) > 0
+

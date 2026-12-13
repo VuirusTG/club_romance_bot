@@ -154,15 +154,15 @@ def overlay_post_typography(
         else:
             headline = ""
     if headline:
-        headline_size = int(height * 0.048)  # ~48px on 1000px image
+        lines: list[str] = []
+        headline_size = int(height * 0.048)
         headline_font = _get_font(CANDIDATE_FONTS, headline_size)
-
-        lines = wrap_text(headline, headline_font, max_text_width, draw)
-        if len(lines) > 3:
-            # Scale down if too long
-            headline_size = int(height * 0.038)
+        for ratio in (0.048, 0.042, 0.037, 0.032, 0.027):
+            headline_size = int(height * ratio)
             headline_font = _get_font(CANDIDATE_FONTS, headline_size)
-            lines = wrap_text(headline, headline_font, max_text_width, draw)[:3]
+            lines = wrap_text(headline, headline_font, max_text_width, draw)
+            if len(lines) <= 3:
+                break
 
         line_height = int(headline_size * 1.25)
         total_text_h = len(lines) * line_height
