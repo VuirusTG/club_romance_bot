@@ -17,6 +17,7 @@ from bot.services.content_engine.image_providers import (
     GeminiImageProvider,
     CloudflareFluxProvider,
     KandinskyImageProvider,
+    PollinationsImageProvider,
     ImageGenerationRouter,
     ImageGenerationResult,
     save_image_bytes,
@@ -179,9 +180,69 @@ def test_cloudflare_and_kandinsky_provider_properties():
 
 def test_image_router_provider_preference():
     router = ImageGenerationRouter()
-    # When no key is set, defaults to configured check
+    # When no key is set, defaults to configured check (including free Pollinations fallback)
     preferred = router.get_preferred_provider()
-    assert preferred.provider_name in ["gemini", "cloudflare", "kandinsky"]
+    assert preferred.provider_name in ["gemini", "cloudflare", "kandinsky", "pollinations"]
+
+
+def test_pollinations_provider_generates_zero_cost_image(tmp_path, monkeypatch):
+    import asyncio
+    from bot.services.content_engine import image_providers
+
+    buf = io.BytesIO()
+    Image.new("RGB", (768, 960), color=(40, 20, 70)).save(buf, format="JPEG")
+    fake_jpeg = buf.getvalue()
+
+    captured_urls: list[str] = []
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Type": "image/jpeg"}
+
+        async def read(self):
+            return fake_jpeg
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, url, **kwargs):
+            captured_urls.append(url)
+            return FakeResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(image_providers.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(
+        image_providers,
+        "save_image_bytes",
+        lambda img_bytes, provider, prefix="img": (str(tmp_path / "pol.jpg"), "image/jpeg", 768, 960, len(img_bytes)),
+    )
+    monkeypatch.setattr(image_providers, "upload_image_to_cdn", AsyncMock(return_value="https://iili.io/pol_ok.jpg"))
+
+    async def _run():
+        prov = PollinationsImageProvider(enabled=True)
+        assert prov.is_configured() is True
+        assert prov.cost_per_image_usd == 0.0
+        res = await prov.generate("Vicky glowing wings --ar 4:5", aspect_ratio="4:5")
+        assert res.is_success is True
+        assert res.provider == "pollinations"
+        assert res.image_url == "https://iili.io/pol_ok.jpg"
+        assert res.width == 768 and res.height == 960
+        assert "width=768&height=960" in captured_urls[0]
+        assert "nologo=true" in captured_urls[0]
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------

@@ -14,7 +14,9 @@ import base64
 import hashlib
 import logging
 import os
+import random
 import time
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -690,6 +692,159 @@ class KandinskyImageProvider(ImageGenerationProvider):
             )
 
 
+class PollinationsImageProvider(ImageGenerationProvider):
+    """Free zero-key FLUX image provider powered by Pollinations.ai."""
+
+    BASE_URL = "https://image.pollinations.ai/prompt"
+
+    def __init__(
+        self,
+        enabled: bool = True,
+        model: str = "flux",
+        timeout_seconds: int = 90,
+    ):
+        self.enabled = enabled
+        self.model = model
+        self.timeout_seconds = min(timeout_seconds, 90)
+
+    @property
+    def provider_name(self) -> str:
+        return "pollinations"
+
+    @property
+    def default_model(self) -> str:
+        return f"pollinations-{self.model}"
+
+    @property
+    def cost_per_image_usd(self) -> float:
+        return 0.0
+
+    def is_configured(self) -> bool:
+        return bool(self.enabled)
+
+    async def generate(
+        self,
+        prompt: str,
+        aspect_ratio: str = "4:5",
+        negative_prompt: str | None = None,
+    ) -> ImageGenerationResult:
+        if not self.is_configured():
+            return ImageGenerationResult(
+                image_url=None,
+                local_path=None,
+                provider=self.provider_name,
+                model=self.default_model,
+                cost_usd=0.0,
+                width=0,
+                height=0,
+                mime_type="",
+                file_size_bytes=0,
+                prompt_used=prompt,
+                is_success=False,
+                error_message="Pollinations provider is disabled.",
+            )
+
+        width, height = (768, 960) if aspect_ratio in ("4:5", "3:4") else ((1024, 576) if aspect_ratio == "16:9" else (768, 768))
+        clean_prompt = " ".join(prompt.split("--ar")[0].split())[:420].strip()
+        encoded_prompt = urllib.parse.quote(clean_prompt, safe="")
+        seed = random.randint(1000, 9999999)
+        url = (
+            f"{self.BASE_URL}/{encoded_prompt}"
+            f"?width={width}&height={height}&nologo=true&model={urllib.parse.quote(self.model)}&seed={seed}"
+        )
+
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        headers = {"User-Agent": "Mozilla/5.0"}
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        err_text = await resp.text()
+                        return ImageGenerationResult(
+                            image_url=None,
+                            local_path=None,
+                            provider=self.provider_name,
+                            model=self.default_model,
+                            cost_usd=0.0,
+                            width=0,
+                            height=0,
+                            mime_type="",
+                            file_size_bytes=0,
+                            prompt_used=clean_prompt,
+                            is_success=False,
+                            error_message=f"Pollinations HTTP {resp.status}: {err_text[:150]}",
+                        )
+
+                    content_type = resp.headers.get("Content-Type", "")
+                    if "image" not in content_type.lower():
+                        return ImageGenerationResult(
+                            image_url=None,
+                            local_path=None,
+                            provider=self.provider_name,
+                            model=self.default_model,
+                            cost_usd=0.0,
+                            width=0,
+                            height=0,
+                            mime_type="",
+                            file_size_bytes=0,
+                            prompt_used=clean_prompt,
+                            is_success=False,
+                            error_message=f"Pollinations returned non-image Content-Type: {content_type}",
+                        )
+
+                    img_bytes = await resp.read()
+                    local_path, mime_type, w, h, size = save_image_bytes(
+                        img_bytes=img_bytes,
+                        provider="pollinations",
+                    )
+                    cdn_url = await upload_image_to_cdn(local_path)
+                    final_url = cdn_url or local_path
+
+                    return ImageGenerationResult(
+                        image_url=final_url,
+                        local_path=local_path,
+                        provider=self.provider_name,
+                        model=self.default_model,
+                        cost_usd=0.0,
+                        width=w,
+                        height=h,
+                        mime_type=mime_type,
+                        file_size_bytes=size,
+                        prompt_used=clean_prompt,
+                        is_success=True,
+                    )
+        except TimeoutError:
+            return ImageGenerationResult(
+                image_url=None,
+                local_path=None,
+                provider=self.provider_name,
+                model=self.default_model,
+                cost_usd=0.0,
+                width=0,
+                height=0,
+                mime_type="",
+                file_size_bytes=0,
+                prompt_used=clean_prompt,
+                is_success=False,
+                error_message=f"Pollinations request timed out after {self.timeout_seconds}s.",
+            )
+        except Exception as e:
+            return ImageGenerationResult(
+                image_url=None,
+                local_path=None,
+                provider=self.provider_name,
+                model=self.default_model,
+                cost_usd=0.0,
+                width=0,
+                height=0,
+                mime_type="",
+                file_size_bytes=0,
+                prompt_used=clean_prompt,
+                is_success=False,
+                error_message=f"Pollinations exception: {str(e)}",
+            )
+
+
 class ImageGenerationRouter:
     """Manages provider selection, budget limits, retry loops, and fallbacks."""
 
@@ -711,6 +866,10 @@ class ImageGenerationRouter:
             secret_key=self.settings.kandinsky_secret_key,
             timeout_seconds=self.settings.image_request_timeout,
         )
+        self.pollinations_provider = PollinationsImageProvider(
+            enabled=getattr(self.settings, "pollinations_enabled", True),
+            timeout_seconds=self.settings.image_request_timeout,
+        )
 
     def get_preferred_provider(self) -> ImageGenerationProvider:
         mode = (self.settings.image_provider or "auto").lower()
@@ -720,14 +879,18 @@ class ImageGenerationRouter:
             return self.cloudflare_provider
         if mode == "kandinsky":
             return self.kandinsky_provider
+        if mode == "pollinations":
+            return self.pollinations_provider
 
-        # Auto selection: Gemini if key present, else Cloudflare, else Kandinsky
+        # Auto selection: Gemini -> Cloudflare -> Kandinsky -> free zero-key Pollinations
         if self.gemini_provider.is_configured():
             return self.gemini_provider
         if self.cloudflare_provider.is_configured():
             return self.cloudflare_provider
         if self.kandinsky_provider.is_configured():
             return self.kandinsky_provider
+        if self.pollinations_provider.is_configured():
+            return self.pollinations_provider
         return self.gemini_provider
 
     async def generate_with_fallback(
@@ -755,8 +918,13 @@ class ImageGenerationRouter:
         if preferred.is_configured():
             candidate_providers.append(preferred)
 
-        # Fallbacks in order (automatically skip unconfigured providers)
-        for p in [self.cloudflare_provider, self.gemini_provider, self.kandinsky_provider]:
+        # Fallbacks in order (automatically skip unconfigured providers, end with zero-key Pollinations)
+        for p in [
+            self.cloudflare_provider,
+            self.gemini_provider,
+            self.kandinsky_provider,
+            self.pollinations_provider,
+        ]:
             if p.provider_name != preferred.provider_name and p.is_configured():
                 candidate_providers.append(p)
 
@@ -775,8 +943,8 @@ class ImageGenerationRouter:
                 is_success=False,
                 error_message=(
                     "Не настроен ни один AI-провайдер генерации изображений. "
-                    "Укажите CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (и IMAGE_PROVIDER=cloudflare) "
-                    "или GEMINI_API_KEY в переменных окружения (.env / Render Environment)."
+                    "Включите POLLINATIONS_ENABLED=true (бесплатно без ключа) либо укажите "
+                    "CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID или GEMINI_API_KEY."
                 ),
             )
 

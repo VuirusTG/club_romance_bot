@@ -31,10 +31,11 @@ class Settings(BaseSettings):
     kandinsky_secret_key: str | None = None
 
     # Image Generation Provider Configuration
-    image_provider: str = "auto"  # "gemini", "cloudflare", "kandinsky", "auto"
+    image_provider: str = "auto"  # "auto", "cloudflare", "gemini", "kandinsky", "pollinations"
     image_model: str = "imagen-3.0-generate-002"
     image_api_key: str | None = None
     image_generation_enabled: bool = True
+    pollinations_enabled: bool = True
     image_dry_run: bool = False
     image_max_retries: int = 2
     image_request_timeout: int = 120

@@ -148,6 +148,7 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
 
     img_router = ai_engine.image_router
     cf_icon = "🟢 настроен" if img_router.cloudflare_provider.is_configured() else "🔴 нет ключей"
+    pol_icon = "🟢 готов (бесплатно, без ключа)" if img_router.pollinations_provider.is_configured() else "🔴 выключен"
     gem_icon = "🟢 настроен" if img_router.gemini_provider.is_configured() else "🔴 нет ключа"
     kand_icon = "🟢 настроен" if img_router.kandinsky_provider.is_configured() else "🔴 нет ключей"
     img_mode = html.escape(curr_settings.image_provider or "auto")
@@ -163,6 +164,7 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
         f"• Threads: {th_icon}\n\n"
         f"🎨 <b>AI-генерация фото</b> (режим: <code>{img_mode}</code>):\n"
         f"• Cloudflare FLUX: {cf_icon}\n"
+        f"• Pollinations FLUX: {pol_icon}\n"
         f"• Gemini Imagen: {gem_icon}\n"
         f"• Kandinsky: {kand_icon}\n\n"
         f"🛡 Dry-Run: {dry_run_text}\n\n"
@@ -918,7 +920,7 @@ async def content_regenerate_art_callback(callback: CallbackQuery) -> None:
                     callback.message,
                     f"⚠️ <b>Ошибка генерации изображения для поста #{post_id}:</b>\n\n"
                     f"<code>{html.escape(err_msg[:300])}</code>\n\n"
-                    "<i>Убедитесь, что провайдер (Cloudflare Workers AI / Gemini) настроен и ключи заданы в настройках.</i>",
+                    "<i>Проверьте доступность провайдеров (Cloudflare Workers AI / Pollinations / Gemini) в настройках.</i>",
                     reply_markup=_menu([
                         [_btn("🔄 Попробовать снова", f"admin:content:regen_art:{post_id}")],
                         [_btn("🔙 К посту", f"admin:content:post:{post_id}")],
@@ -1199,7 +1201,7 @@ async def content_fsm_message_handler(message: Message) -> None:
                 await _safe_edit_text(
                     wait_msg,
                     f"⚠️ <b>Ошибка генерации фото:</b>\n\n<code>{html.escape((err or '')[:300])}</code>\n\n"
-                    "<i>Проверьте настройки провайдера (Cloudflare Workers AI / Gemini) в .env.</i>",
+                    "<i>Проверьте доступность провайдеров (Cloudflare Workers AI / Pollinations / Gemini) в настройках.</i>",
                     reply_markup=_menu([
                         [_btn("🔄 Попробовать снова", "admin:content:gen_image")],
                         [_btn("🔙 К контенту", "admin:content:home")],

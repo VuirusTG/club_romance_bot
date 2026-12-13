@@ -276,7 +276,7 @@ def test_image_router_skips_unconfigured_gemini_and_reports_missing_keys():
     from bot.services.content_engine.image_providers import ImageGenerationRouter
 
     async def _run():
-        # Case 1: No keys configured anywhere -> clear diagnostic message
+        # Case 1: No keys configured anywhere & Pollinations disabled -> clear diagnostic message
         s_empty = Settings(
             image_provider="gemini",
             gemini_api_key="",
@@ -285,12 +285,43 @@ def test_image_router_skips_unconfigured_gemini_and_reports_missing_keys():
             cloudflare_account_id="",
             kandinsky_api_key="",
             kandinsky_secret_key="",
+            pollinations_enabled=False,
         )
         router_empty = ImageGenerationRouter(s_empty)
         res_empty = await router_empty.generate_with_fallback("test prompt")
         assert res_empty.is_success is False
         assert "CLOUDFLARE_API_TOKEN" in (res_empty.error_message or "")
         assert "GEMINI_API_KEY" in (res_empty.error_message or "")
+
+        # Case 1b: No keys configured anywhere, default pollinations_enabled=True -> falls back to free Pollinations
+        s_free = Settings(
+            image_provider="auto",
+            gemini_api_key="",
+            image_api_key="",
+            cloudflare_api_token="",
+            cloudflare_account_id="",
+            kandinsky_api_key="",
+            kandinsky_secret_key="",
+            pollinations_enabled=True,
+        )
+        router_free = ImageGenerationRouter(s_free)
+        mock_pol_res = ImageGenerationResult(
+            image_url="https://iili.io/pol_ok.jpg",
+            local_path=None,
+            provider="pollinations",
+            model="pollinations-flux",
+            cost_usd=0.0,
+            width=768,
+            height=960,
+            mime_type="image/jpeg",
+            file_size_bytes=12345,
+            prompt_used="test prompt",
+            is_success=True,
+        )
+        with patch.object(router_free.pollinations_provider, "generate", AsyncMock(return_value=mock_pol_res)):
+            res_free = await router_free.generate_with_fallback("test prompt")
+            assert res_free.is_success is True
+            assert res_free.provider == "pollinations"
 
         # Case 2: image_provider='gemini' without key, but Cloudflare IS configured -> falls back to Cloudflare
         s_cf = Settings(
