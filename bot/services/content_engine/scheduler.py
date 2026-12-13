@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 def get_platform_publishers(bot: Bot | None = None) -> dict[str, BaseSocialPublisher]:
     return {
         SocialPlatform.TELEGRAM.value: TelegramPublisher(bot=bot),
-        SocialPlatform.VK.value: VkPublisher(),
+        SocialPlatform.VK.value: VkPublisher(bot=bot),
         SocialPlatform.INSTAGRAM.value: InstagramPublisher(bot=bot),
         SocialPlatform.THREADS.value: ThreadsPublisher(bot=bot),
     }

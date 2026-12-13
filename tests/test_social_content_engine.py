@@ -553,3 +553,106 @@ def test_free_zernio_and_webhook_publishers_dispatch(tmp_path, monkeypatch):
 
     asyncio.run(_run())
 
+
+def test_vk_publisher_uploads_photo_from_url_and_local_file(tmp_path, monkeypatch):
+    import json
+    from bot.services.content_engine.publishers import vk as vk_mod
+
+    local_img = tmp_path / "vk_art.jpg"
+    local_img.write_bytes(b"\xff\xd8\xff\xe0fake_jpg_bytes")
+
+    requests_log: list[tuple[str, str, object]] = []
+
+    class FakeResp:
+        def __init__(self, status: int, body: bytes | str, headers: dict | None = None):
+            self.status = status
+            self._bytes = body.encode("utf-8") if isinstance(body, str) else body
+            self.headers = headers or {}
+
+        async def read(self):
+            return self._bytes
+
+        async def text(self, **kwargs):
+            return self._bytes.decode("utf-8", errors="ignore")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            requests_log.append(("GET", url, None))
+            return FakeResp(200, b"\x89PNGfake_remote_img", headers={"Content-Type": "image/png"})
+
+        def post(self, url, data=None, **kwargs):
+            requests_log.append(("POST", url, data))
+            if url.endswith("photos.getWallUploadServer"):
+                return FakeResp(200, json.dumps({"response": {"upload_url": "https://pu.vk.com/upload123"}}))
+            if url == "https://pu.vk.com/upload123":
+                return FakeResp(200, json.dumps({"server": 77, "photo": "[{\"sizes\":[]}]", "hash": "h123"}))
+            if url.endswith("photos.saveWallPhoto"):
+                return FakeResp(200, json.dumps({"response": [{"id": 9876, "owner_id": -123456}]}))
+            if url.endswith("wall.post"):
+                return FakeResp(200, json.dumps({"response": {"post_id": 555}}))
+            return FakeResp(404, "{}")
+
+    monkeypatch.setattr(vk_mod.aiohttp, "ClientSession", FakeClientSession)
+    mock_settings = MagicMock(
+        vk_access_token="vk_tok",
+        vk_group_id="-123456",
+        social_publish_dry_run=False,
+    )
+    monkeypatch.setattr("bot.services.content_engine.publishers.vk.get_settings", lambda: mock_settings)
+
+    async def _run():
+        pub = VkPublisher()
+
+        # 1. Public HTTPS image URL
+        var_url = SocialPostVariant(
+            id=10,
+            post_id=1,
+            platform="vk",
+            text="Пост с фото по URL",
+            image_url="https://iili.io/sample.png",
+        )
+        res_url = await pub.publish(var_url, dry_run=False)
+        assert res_url.success is True
+        assert res_url.external_post_id == "-123456_555"
+
+        wall_call = next(r for r in requests_log if r[1].endswith("wall.post"))
+        assert wall_call[2]["attachments"] == "photo-123456_9876"
+        assert wall_call[2]["owner_id"] == -123456
+        assert any(r[0] == "GET" and r[1] == "https://iili.io/sample.png" for r in requests_log)
+
+        # 2. Local image file
+        requests_log.clear()
+        var_local = SocialPostVariant(
+            id=11,
+            post_id=1,
+            platform="vk",
+            text="Пост с локальным фото",
+            image_url=str(local_img),
+        )
+        res_local = await pub.publish(var_local, dry_run=False)
+        assert res_local.success is True
+        wall_local = next(r for r in requests_log if r[1].endswith("wall.post"))
+        assert wall_local[2]["attachments"] == "photo-123456_9876"
+
+        # 3. Text-only post still omits attachments cleanly
+        requests_log.clear()
+        var_txt = SocialPostVariant(id=12, post_id=1, platform="vk", text="Текстовый пост", image_url=None)
+        res_txt = await pub.publish(var_txt, dry_run=False)
+        assert res_txt.success is True
+        wall_txt = next(r for r in requests_log if r[1].endswith("wall.post"))
+        assert "attachments" not in wall_txt[2]
+
+    asyncio.run(_run())
+

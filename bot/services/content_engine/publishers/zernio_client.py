@@ -63,6 +63,38 @@ async def _load_media_bytes(image_ref: str, bot: Bot | None = None) -> tuple[byt
     return None
 
 
+async def load_image_bytes(
+    image_ref: str,
+    bot: Bot | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> tuple[bytes, str, str] | None:
+    """Loads image bytes, filename, and MIME type from HTTP URL, local file, or Telegram file_id."""
+    ref = (image_ref or "").strip()
+    if not ref:
+        return None
+
+    if ref.startswith(("http://", "https://")):
+        own_session = session is None
+        client = session or aiohttp.ClientSession()
+        try:
+            async with client.get(ref, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                if resp.status >= 400:
+                    return None
+                raw = await resp.read()
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if not ctype.startswith("image/"):
+                    ctype = "image/jpeg"
+                ext = mimetypes.guess_extension(ctype) or ".jpg"
+                if ext == ".jpe":
+                    ext = ".jpg"
+                return raw, f"image{ext}", ctype
+        finally:
+            if own_session:
+                await client.close()
+
+    return await _load_media_bytes(ref, bot=bot)
+
+
 async def _upload_bytes_via_presign(
     session: aiohttp.ClientSession,
     api_key: str,

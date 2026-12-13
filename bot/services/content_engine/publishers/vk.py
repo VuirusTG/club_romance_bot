@@ -1,9 +1,14 @@
+import json
 import logging
+from typing import Any
+
+from aiogram import Bot
 import aiohttp
 
 from bot.config import get_settings
 from bot.database.models import SocialPostVariant
 from bot.services.content_engine.publishers.base import BaseSocialPublisher
+from bot.services.content_engine.publishers.zernio_client import load_image_bytes
 from bot.services.content_engine.types import PublishResult, SocialPlatform
 
 logger = logging.getLogger(__name__)
@@ -12,8 +17,9 @@ logger = logging.getLogger(__name__)
 class VkPublisher(BaseSocialPublisher):
     VK_API_VERSION = "5.199"
 
-    def __init__(self) -> None:
+    def __init__(self, bot: Bot | None = None) -> None:
         self.settings = get_settings()
+        self.bot = bot
 
     @property
     def platform_name(self) -> str:
@@ -21,6 +27,75 @@ class VkPublisher(BaseSocialPublisher):
 
     def is_configured(self) -> bool:
         return bool(self.settings.vk_access_token and self.settings.vk_group_id)
+
+    async def _vk_call(
+        self,
+        session: aiohttp.ClientSession,
+        method: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        payload = {
+            **params,
+            "access_token": self.settings.vk_access_token,
+            "v": self.VK_API_VERSION,
+        }
+        url = f"https://api.vk.com/method/{method}"
+        async with session.post(url, data=payload, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            raw_text = await resp.text()
+            return json.loads(raw_text) if raw_text else {}
+
+    async def _upload_wall_photo(
+        self,
+        session: aiohttp.ClientSession,
+        group_id: int,
+        image_ref: str,
+    ) -> str | None:
+        """Uploads an image to VK wall upload server and returns 'photo{owner_id}_{id}' attachment."""
+        loaded = await load_image_bytes(image_ref, bot=self.bot, session=session)
+        if not loaded:
+            logger.warning("VK publisher could not load image bytes from ref=%r; skipping attachment.", image_ref)
+            return None
+
+        file_bytes, filename, content_type = loaded
+
+        # Step 1: get upload server URL
+        server_res = await self._vk_call(session, "photos.getWallUploadServer", {"group_id": group_id})
+        if "error" in server_res:
+            err = server_res["error"]
+            raise RuntimeError(f"VK photos.getWallUploadServer error {err.get('error_code')}: {err.get('error_msg')}")
+        upload_url = server_res.get("response", {}).get("upload_url")
+        if not upload_url:
+            raise RuntimeError("VK photos.getWallUploadServer returned empty upload_url")
+
+        # Step 2: upload multipart photo bytes
+        form = aiohttp.FormData()
+        form.add_field("photo", file_bytes, filename=filename, content_type=content_type)
+        async with session.post(upload_url, data=form, timeout=aiohttp.ClientTimeout(total=45)) as upload_resp:
+            upload_text = await upload_resp.text()
+            upload_data = json.loads(upload_text) if upload_text else {}
+
+        if not upload_data.get("photo") or upload_data.get("photo") == "[]":
+            raise RuntimeError(f"VK photo upload failed: {upload_text[:200]}")
+
+        # Step 3: save wall photo
+        save_res = await self._vk_call(
+            session,
+            "photos.saveWallPhoto",
+            {
+                "group_id": group_id,
+                "server": upload_data["server"],
+                "photo": upload_data["photo"],
+                "hash": upload_data["hash"],
+            },
+        )
+        if "error" in save_res:
+            err = save_res["error"]
+            raise RuntimeError(f"VK photos.saveWallPhoto error {err.get('error_code')}: {err.get('error_msg')}")
+        saved_list = save_res.get("response") or []
+        if not saved_list:
+            raise RuntimeError("VK photos.saveWallPhoto returned empty response")
+        photo_info = saved_list[0]
+        return f"photo{photo_info['owner_id']}_{photo_info['id']}"
 
     async def publish(self, variant: SocialPostVariant, dry_run: bool = False) -> PublishResult:
         if dry_run or self.settings.social_publish_dry_run:
@@ -38,36 +113,37 @@ class VkPublisher(BaseSocialPublisher):
             )
 
         try:
-            group_id = int(self.settings.vk_group_id.lstrip("-"))
+            group_id = int(str(self.settings.vk_group_id).lstrip("-"))
             owner_id = -group_id
 
-            params = {
-                "access_token": self.settings.vk_access_token,
-                "v": self.VK_API_VERSION,
+            params: dict[str, Any] = {
                 "owner_id": owner_id,
                 "from_group": 1,
                 "message": variant.text,
             }
 
-            url = "https://api.vk.com/method/wall.post"
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, data=params, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                    data = await resp.json()
-                    if "error" in data:
-                        err_msg = data["error"].get("error_msg", "Unknown VK error")
-                        err_code = data["error"].get("error_code")
-                        return PublishResult(
-                            success=False,
-                            error_message=f"VK API error {err_code}: {err_msg}",
-                            raw_response=str(data),
-                        )
-                    post_id = data.get("response", {}).get("post_id")
+                if variant.image_url:
+                    attachment = await self._upload_wall_photo(session, group_id, variant.image_url)
+                    if attachment:
+                        params["attachments"] = attachment
+
+                data = await self._vk_call(session, "wall.post", params)
+                if "error" in data:
+                    err_msg = data["error"].get("error_msg", "Unknown VK error")
+                    err_code = data["error"].get("error_code")
                     return PublishResult(
-                        success=True,
-                        external_post_id=f"{owner_id}_{post_id}",
-                        is_dry_run=False,
+                        success=False,
+                        error_message=f"VK API error {err_code}: {err_msg}",
                         raw_response=str(data),
                     )
+                post_id = data.get("response", {}).get("post_id")
+                return PublishResult(
+                    success=True,
+                    external_post_id=f"{owner_id}_{post_id}",
+                    is_dry_run=False,
+                    raw_response=str(data),
+                )
         except Exception as e:
             logger.error(f"VK publishing exception: {e}", exc_info=True)
             return PublishResult(
