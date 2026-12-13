@@ -8,6 +8,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from bot.database.database import AsyncSessionFactory
 from bot.database.repositories import content
 from bot.handlers.common import ensure_user_from_callback, ensure_user_from_message
+from bot.services.news_processor import format_news_entry_parts
 
 
 router = Router(name="updates")
@@ -35,10 +36,14 @@ async def _updates_payload():
         lines.append(f"📅 <b>{post.created_at:%d.%m.%Y}</b>")
         if post.game_version:
             lines.append(f"📱 Версия: <code>{html.escape(post.game_version)}</code>")
-        lines.append(f"📢 <b>{html.escape(post.title)}</b>")
-        body_snippet = (post.body or "").strip()
-        if len(body_snippet) > 450:
-            body_snippet = body_snippet[:447] + "..."
+        title_text, body_snippet = format_news_entry_parts(
+            post.title,
+            post.body,
+            post.source_name or "",
+            post.game_version,
+            max_body_len=450,
+        )
+        lines.append(f"📢 <b>{html.escape(title_text)}</b>")
         if body_snippet:
             lines.append(html.escape(body_snippet))
         if post.source_name:

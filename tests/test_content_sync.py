@@ -18,6 +18,7 @@ from bot.services.content_sync import (
 )
 from bot.services.news_processor import (
     _truncate_at_sentence,
+    format_news_entry_parts,
     is_relevant_game_news,
     summarize_news_deterministic,
 )
@@ -408,3 +409,35 @@ def test_admin_guide_report_kept_detailed_while_user_format_is_simple(monkeypatc
         "🆕 Добавлены новые истории <b>Дева Чёрных вод</b>\n"
         "📖 Добавлены новые серии в историю <b>Шифр Шекспира</b>"
     )
+
+
+def test_long_news_never_produces_truncated_duplicate_headline():
+    bingo_raw = (
+        "Удалось ли вам догнать воришку благодаря сытному завтраку, получить парик от Сиире "
+        "или выиграть уникальный наряд? Пора проверить, каким выдалось для вас ноябрьское обновление! "
+        "Мы подготовили для вас бинго из 20 пунктов, посвящённых событиям новых серий."
+    )
+    title, body = summarize_news_deterministic(bingo_raw, "Официальный TG")
+    assert "..." not in title and "…" not in title
+    assert title == "🎯 Интерактив «Бинго» по обновлению"
+    assert "Удалось ли вам догнать воришку" in body
+
+    # Generic long update sentence without 'бинго' also avoids truncated '...' headline
+    month_raw = (
+        "Смогли ли вы раскрыть все тайны в новых главах и сохранить отношения с фаворитами? "
+        "Декабрьское обновление уже ждёт игроков в приложении."
+    )
+    m_title, m_body = summarize_news_deterministic(month_raw, "Официальный TG")
+    assert "..." not in m_title and "…" not in m_title
+    assert m_title == "🚀 Декабрьское обновление"
+    assert not m_body.lower().startswith(m_title.lower())
+
+    # Legacy DB post with already-truncated headline gets normalized cleanly
+    fixed_title, fixed_body = format_news_entry_parts(
+        "Удалось ли вам догнать воришку благодаря сытному завтраку, получить парик от Сиире...",
+        bingo_raw,
+        "Официальный TG",
+    )
+    assert fixed_title == "🎯 Интерактив «Бинго» по обновлению"
+    assert not fixed_title.endswith(("...", "…"))
+    assert not fixed_body.lower().startswith(fixed_title.lower())

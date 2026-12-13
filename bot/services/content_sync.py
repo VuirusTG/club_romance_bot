@@ -40,6 +40,7 @@ from bot.database.models import (
 )
 from bot.services.news_processor import (
     _truncate_at_sentence,
+    format_news_entry_parts,
     is_relevant_game_news,
     polish_news_item,
     summarize_news_deterministic,
@@ -855,12 +856,14 @@ class ContentSyncService:
         lines = ["🆕 <b>Официальные новости «Клуба Романтики»</b>", ""]
         for p in latest_posts:
             ver_badge = f" (v{html_lib.escape(p.game_version)})" if p.game_version else ""
-            title_text = (p.title or "").strip()
+            title_text, snippet = format_news_entry_parts(
+                p.title,
+                p.body,
+                p.source_name or "",
+                p.game_version,
+                max_body_len=280,
+            )
             lines.append(f"📢 <b>{html_lib.escape(title_text)}</b>{ver_badge}")
-            snippet = (p.body or "").strip()
-            if title_text and snippet.lower().startswith(title_text.lower()):
-                snippet = snippet[len(title_text) :].lstrip(" .:-\n")
-            snippet = _truncate_at_sentence(snippet, max_len=280)
             if snippet:
                 lines.append(html_lib.escape(snippet))
             lines.append("")

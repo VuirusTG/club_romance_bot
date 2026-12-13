@@ -172,16 +172,33 @@ def _extract_quoted_story(text: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def _extract_month_update_title(low_text: str) -> str | None:
+    m = re.search(
+        r"\b(январск\w+|февральск\w+|мартовск\w+|апрельск\w+|майск\w+|июньск\w+|"
+        r"июльск\w+|августовск\w+|сентябрьск\w+|октябрьск\w+|ноябрьск\w+|декабрьск\w+)\s+обновлен\w*",
+        low_text,
+    )
+    if not m:
+        return None
+    adj = m.group(1).capitalize()
+    return f"🚀 {adj} обновление"
+
+
 def summarize_news_deterministic(raw_text: str, source_name: str = "", game_version: str | None = None) -> tuple[str, str]:
     """Produces a clean, non-repetitive (title, body) pair from raw official news text."""
     clean = _strip_leading_emojis_and_hashtags(raw_text)
     low = clean.lower()
     story_name = _extract_quoted_story(clean)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    first_sent = sentences[0] if sentences else clean
+    used_first_sentence_as_title = False
 
-    # Determine clear category headline
+    # Determine clear category headline (never truncate a long sentence with '...')
     if "app store" in source_name.lower():
         title = f"📱 Обновление {game_version} в App Store" if game_version else "📱 Новое обновление игры в App Store"
         return title, _truncate_at_sentence(raw_text, max_len=500)
+
+    month_title = _extract_month_update_title(low)
 
     if re.search(r"алмазн\w+\s+лихорадк", low):
         title = "💎 Стартует Алмазная Лихорадка!"
@@ -191,8 +208,12 @@ def summarize_news_deterministic(raw_text: str, source_name: str = "", game_vers
         title = "🛍 Объявлен День Шопинга!"
     elif re.search(r"недел\w+\s+фортун|колес\w+\s+фортун", low):
         title = "🍀 Событие «Неделя Фортуны»"
-    elif re.search(r"тех(?:\.|ническ\w+)\s+обновлен", low):
+    elif re.search(r"\bбинго\b", low):
+        title = "🎯 Интерактив «Бинго» по обновлению"
+    elif re.search(r"тех(?:\.|ническ\w+)\s+обновлен|профилакти", low):
         title = f"🛠 Техническое обновление {game_version}" if game_version else "🛠 Техническое обновление игры"
+    elif re.search(r"исправлен\w+\s+ошиб", low):
+        title = f"🔧 Исправление ошибок ({game_version})" if game_version else "🔧 Исправление ошибок в игре"
     elif re.search(r"расписани|график\w*\s+выход", low):
         title = "📅 График выхода новых серий"
     elif re.search(r"финал", low) and story_name:
@@ -201,12 +222,24 @@ def summarize_news_deterministic(raw_text: str, source_name: str = "", game_vers
         title = f"🆕 Анонс новой истории «{story_name}»"
     elif game_version:
         title = f"🚀 Вышло обновление {game_version}"
+    elif month_title:
+        title = month_title
+    elif re.search(r"нов\w+\s+сери", low) and story_name:
+        title = f"📖 Новые серии «{story_name}»"
+    elif re.search(r"нов\w+\s+сери", low):
+        title = "📖 Выход новых серий"
+    elif re.search(r"обновлен", low):
+        title = "🚀 Новости обновления игры"
+    elif len(first_sent) <= 65 and not first_sent.endswith(("...", "…")) and len(sentences) > 1:
+        title = f"📢 {first_sent}"
+        used_first_sentence_as_title = True
+    elif story_name:
+        title = f"📢 Новости «{story_name}»"
     else:
-        first_sent = re.split(r"(?<=[.!?])\s+", clean)[0]
-        title = _truncate_at_sentence(first_sent, max_len=85)
+        title = "📢 Новости «Клуба Романтики»"
 
     # Build concise body avoiding hype intros and never duplicating title
-    sentences = re.split(r"(?<=[.!?])\s+", clean)
+    normalized_title = re.sub(r"^[^\wа-яА-ЯёЁ«\"(]+", "", title).strip().lower()
     informative: list[str] = []
     fluff_starts = (
         "отличные новости для тех",
@@ -215,19 +248,47 @@ def summarize_news_deterministic(raw_text: str, source_name: str = "", game_vers
         "привет, друзья",
         "сегодня хотим поделиться",
     )
-    for sent in sentences:
-        s_clean = sent.strip()
-        if not s_clean:
+    for idx, s_clean in enumerate(sentences):
+        if used_first_sentence_as_title and idx == 0:
             continue
         if s_clean.lower().startswith(fluff_starts) and len(sentences) > 1:
             continue
-        if s_clean.lower() == title.lower().lstrip("💎☕🛍🍀🛠📅🎭🆕🚀📱 "):
+        if s_clean.lower() == normalized_title:
             continue
         informative.append(s_clean)
 
     body_source = " ".join(informative) if informative else clean
     body = _truncate_at_sentence(body_source, max_len=320)
     return title[:120], body
+
+
+def format_news_entry_parts(
+    title: str | None,
+    body: str | None,
+    source_name: str = "",
+    game_version: str | None = None,
+    *,
+    max_body_len: int = 280,
+) -> tuple[str, str]:
+    """Normalizes stored or fresh news (title, body) so title is never cut off or duplicated in body."""
+    title_text = (title or "").strip()
+    snippet = (body or "").strip()
+
+    norm_title = re.sub(r"^[^\wа-яА-ЯёЁ«\"(]+", "", title_text).rstrip(".… ").strip().lower()
+    is_truncated_dup = bool(
+        title_text.endswith(("...", "…"))
+        or (len(norm_title) >= 20 and snippet.lower().startswith(norm_title[:25]))
+    )
+    if is_truncated_dup and snippet:
+        title_text, snippet = summarize_news_deterministic(
+            snippet,
+            source_name,
+            game_version,
+        )
+    elif title_text and snippet.lower().startswith(title_text.lower()):
+        snippet = snippet[len(title_text) :].lstrip(" .:-\n")
+
+    return title_text, _truncate_at_sentence(snippet, max_len=max_body_len)
 
 
 async def polish_news_item(
@@ -303,7 +364,14 @@ async def polish_news_item(
             parsed = json.loads(match.group(0) if match else content)
             ai_title = str(parsed.get("title") or "").strip()
             ai_body = str(parsed.get("body") or "").strip()
-            if ai_title and ai_body and len(ai_title) <= 120:
+            norm_ai_title = re.sub(r"^[^\wа-яА-ЯёЁ«\"(]+", "", ai_title).strip().lower()
+            if (
+                ai_title
+                and ai_body
+                and len(ai_title) <= 120
+                and not ai_title.endswith(("...", "…"))
+                and (not norm_ai_title or not ai_body.lower().startswith(norm_ai_title[:25]))
+            ):
                 return ai_title, _truncate_at_sentence(ai_body, max_len=350)
     except Exception as e:
         logger.debug("AI news polish fallback used: %s", e)
