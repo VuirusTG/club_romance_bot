@@ -136,12 +136,13 @@ class ContentAIEngine:
         # 3. Optional Russian Typography Overlay (Pillow)
         if apply_overlay and self.text_overlay_mode == "OVERLAY_TEXT_MODE" and concept:
             try:
+                watermark_val = (getattr(settings, "image_watermark", None) or "").strip() or None
                 overlay_path = overlay_post_typography(
                     image_path=res.local_path,
                     badge=concept.badge,
                     headline=concept.headline,
-                    subtitle=concept.visual_concept[:60] if len(concept.visual_concept) > 60 else None,
-                    watermark="@rc_walkthrough_bot",
+                    subtitle=None,
+                    watermark=watermark_val,
                 )
                 res.local_path = overlay_path
                 cdn_url = await upload_image_to_cdn(overlay_path)

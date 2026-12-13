@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from PIL import Image, ImageDraw, ImageFont
 
 logger = logging.getLogger(__name__)
@@ -73,13 +74,19 @@ def wrap_text(text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max
     return lines
 
 
+def _clean_overlay_text(text: str) -> str:
+    """Strips astral Unicode emojis that render as tofu boxes in DejaVu/Linux fonts."""
+    cleaned = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]", "", text or "")
+    return " ".join(cleaned.split()).strip()
+
+
 def overlay_post_typography(
     image_path: str,
     output_path: str | None = None,
     badge: str | None = None,
     headline: str | None = None,
     subtitle: str | None = None,
-    watermark: str = "@rc_walkthrough_bot",
+    watermark: str | None = None,
 ) -> str:
     """Overlays high-legibility Russian typography on top of generated art.
 
@@ -114,31 +121,38 @@ def overlay_post_typography(
 
     # 2. Render Top Badge / Category Chip
     if badge:
-        badge_text = badge.strip().upper()
-        badge_font = _get_font(CANDIDATE_FONTS, int(height * 0.024))
-        badge_bbox = draw.textbbox((0, 0), badge_text, font=badge_font)
-        badge_w = badge_bbox[2] - badge_bbox[0]
-        badge_h = badge_bbox[3] - badge_bbox[1]
+        badge_text = _clean_overlay_text(badge).upper()
+        if badge_text:
+            badge_font = _get_font(CANDIDATE_FONTS, int(height * 0.024))
+            badge_bbox = draw.textbbox((0, 0), badge_text, font=badge_font)
+            badge_w = badge_bbox[2] - badge_bbox[0]
+            badge_h = badge_bbox[3] - badge_bbox[1]
 
-        chip_pad_x = 18
-        chip_pad_y = 8
-        chip_x = margin_x
-        chip_y = int(height * 0.06)
+            chip_pad_x = 18
+            chip_pad_y = 8
+            chip_x = margin_x
+            chip_y = int(height * 0.06)
 
-        # Draw rounded chip container
-        draw.rounded_rectangle(
-            [chip_x, chip_y, chip_x + badge_w + (2 * chip_pad_x), chip_y + badge_h + (2 * chip_pad_y)],
-            radius=12,
-            fill=(255, 64, 129, 220),  # Romantic crimson accent
-        )
-        draw.text(
-            (chip_x + chip_pad_x, chip_y + chip_pad_y - 2),
-            badge_text,
-            font=badge_font,
-            fill=(255, 255, 255, 255),
-        )
+            # Draw rounded chip container
+            draw.rounded_rectangle(
+                [chip_x, chip_y, chip_x + badge_w + (2 * chip_pad_x), chip_y + badge_h + (2 * chip_pad_y)],
+                radius=12,
+                fill=(255, 64, 129, 220),  # Romantic crimson accent
+            )
+            draw.text(
+                (chip_x + chip_pad_x, chip_y + chip_pad_y - 2),
+                badge_text,
+                font=badge_font,
+                fill=(255, 255, 255, 255),
+            )
 
     # 3. Render Bottom Headline and Subtitle
+    if headline:
+        clean_headline = _clean_overlay_text(headline)
+        if clean_headline:
+            headline = clean_headline[:1].upper() + clean_headline[1:]
+        else:
+            headline = ""
     if headline:
         headline_size = int(height * 0.048)  # ~48px on 1000px image
         headline_font = _get_font(CANDIDATE_FONTS, headline_size)

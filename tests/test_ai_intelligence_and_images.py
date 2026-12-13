@@ -127,7 +127,9 @@ def test_art_director_romance_concept():
         text="Поцелуй у Нила и ревность эпистата",
         target_story="Песнь о Красном Ниле",
     )
-    assert "АМЕН" in (concept.badge or "") or "ВЕТКА" in (concept.badge or "")
+    assert "РОМАНТИКА" in (concept.badge or "") or "ВЕТКА" in (concept.badge or "")
+    assert "ПЕСНЬ О КРАСНОМ НИЛЕ" in (concept.badge or "")
+    assert "Амен" in (concept.headline or "")
     assert "Амен" in concept.main_subject or "epistat" in concept.final_prompt.lower()
     assert "romantic" in concept.final_prompt.lower() or "cg" in concept.final_prompt.lower()
 
@@ -295,4 +297,59 @@ def test_topic_idea_suggested_cta_and_defaults_compatibility():
     )
     assert idea2.cta == "Подпишитесь"
     assert idea2.category == "diamonds"
+
+
+def test_overlay_does_not_leak_prompt_or_watermark(tmp_path, monkeypatch):
+    import asyncio
+    from bot.services.content_engine import ai_generator as ag_mod
+
+    img = Image.new("RGB", (768, 960), color=(90, 50, 70))
+    for x in range(150):
+        img.putpixel((x, x), (220, 180, 140))
+    raw_path = str(tmp_path / "raw_malbonte.jpg")
+    img.save(raw_path)
+
+    concept = ArtDirector.create_concept(
+        topic="Ветка с мальбонте",
+        text="Разбор романтической сцены с Мальбонте",
+    )
+    assert "МАЛЬБОНТЕ" not in (concept.badge or "").upper()
+    assert concept.headline == "Ветка с Мальбонте"
+
+    captured_calls: list[dict] = []
+
+    def fake_overlay(**kwargs):
+        captured_calls.append(kwargs)
+        return raw_path
+
+    monkeypatch.setattr(ag_mod, "overlay_post_typography", fake_overlay)
+    monkeypatch.setattr(ag_mod, "upload_image_to_cdn", AsyncMock(return_value="https://iili.io/clean.jpg"))
+
+    engine = ag_mod.ContentAIEngine(api_key=None)
+    fake_gen_res = ImageGenerationResult(
+        image_url=raw_path,
+        local_path=raw_path,
+        provider="pollinations",
+        model="flux",
+        cost_usd=0.0,
+        width=768,
+        height=960,
+        mime_type="image/jpeg",
+        file_size_bytes=50000,
+        prompt_used=concept.final_prompt,
+        is_success=True,
+    )
+    monkeypatch.setattr(engine.image_router, "generate_with_fallback", AsyncMock(return_value=fake_gen_res))
+
+    async def _run():
+        res = await engine.generate_image(concept.final_prompt, concept=concept, apply_overlay=True)
+        assert res.is_success is True
+        assert len(captured_calls) == 1
+        call = captured_calls[0]
+        assert call["subtitle"] is None
+        assert call["watermark"] is None
+        assert "МАЛЬБОНТЕ" not in (call["badge"] or "").upper()
+        assert call["headline"] == "Ветка с Мальбонте"
+
+    asyncio.run(_run())
 

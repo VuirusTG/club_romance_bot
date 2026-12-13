@@ -47,6 +47,7 @@ class Settings(BaseSettings):
 
     # Text / Image Overlay Settings
     image_text_mode: str = "OVERLAY_TEXT_MODE"  # "OVERLAY_TEXT_MODE" or "AI_TEXT_MODE"
+    image_watermark: str | None = None
 
     # Cloudflare Workers AI
     cloudflare_api_token: str | None = None

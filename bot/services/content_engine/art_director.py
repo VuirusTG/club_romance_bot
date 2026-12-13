@@ -157,8 +157,9 @@ class ArtDirector:
             story_connection = f"Reflects the critical diamond decision in {story}"
 
         elif content_type == "romance" and fav_name:
-            badge = f"❤️ ВЕТКА • {fav_name.upper()}"
-            headline = f"Ветка с {fav_name}"
+            fav_display = fav_name[:1].upper() + fav_name[1:]
+            badge = f"❤️ РОМАНТИКА • {story.upper()}"
+            headline = f"Ветка с {fav_display}"
             visual_concept = (
                 f"Romantic and emotionally charged encounter between {fav_name} and the heroine in {story}. "
                 "Intense gaze, palpable romantic tension in a private setting."
@@ -174,8 +175,8 @@ class ArtDirector:
             story_connection = f"Illustrates the romantic bond with {fav_name}"
 
         elif content_type == "update":
-            badge = "🆕 ОБНОВЛЕНИЕ • НОВЫЕ СЕРИИ"
-            headline = f"Расписание: {story}"
+            badge = f"🆕 ОБНОВЛЕНИЕ • {story.upper()}"
+            headline = "Новые серии и ключевые развилки"
             visual_concept = (
                 f"Epic grand visual novel key art representing the climax of {story}. "
                 "Majestic scenery revealing new uncharted territory."
@@ -207,8 +208,15 @@ class ArtDirector:
             story_connection = "Highlights the consequences of pivotal walkthrough choices"
 
         else:
-            badge = f"✨ КЛУБ РОМАНТИКИ • {story.upper()}"
-            headline = topic[:35] if topic else f"История {story}"
+            badge = f"✨ {story.upper()}"
+            raw_topic = " ".join((topic or "").split())
+            if raw_topic and raw_topic.lower() != story.lower():
+                clean_hl = raw_topic[:1].upper() + raw_topic[1:]
+                if len(clean_hl) > 42:
+                    clean_hl = clean_hl[:42].rsplit(" ", 1)[0].rstrip(",;:- ")
+                headline = clean_hl or f"Секреты истории"
+            else:
+                headline = "Разбор сюжета и выборов"
             visual_concept = f"Atmospheric story scene set in {story} ({setting_desc})."
             main_subject = (f"{fav_name} and " if fav_name else "") + (heroine_desc or "protagonist")
             action = "interacting within the story's signature atmosphere"
