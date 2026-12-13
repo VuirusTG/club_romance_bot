@@ -28,8 +28,8 @@ def get_platform_publishers(bot: Bot | None = None) -> dict[str, BaseSocialPubli
     return {
         SocialPlatform.TELEGRAM.value: TelegramPublisher(bot=bot),
         SocialPlatform.VK.value: VkPublisher(),
-        SocialPlatform.INSTAGRAM.value: InstagramPublisher(),
-        SocialPlatform.THREADS.value: ThreadsPublisher(),
+        SocialPlatform.INSTAGRAM.value: InstagramPublisher(bot=bot),
+        SocialPlatform.THREADS.value: ThreadsPublisher(bot=bot),
     }
 
 

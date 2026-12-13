@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     instagram_business_account_id: str | None = None
     threads_user_id: str | None = None
     threads_access_token: str | None = None
+    zernio_api_key: str | None = None
+    zernio_instagram_account_id: str | None = None
+    zernio_threads_account_id: str | None = None
+    social_webhook_url: str | None = None
+    social_webhook_secret: str | None = None
     openai_api_key: str | None = None
     openai_base_url: str | None = None
     openai_model: str = "gpt-4o-mini"

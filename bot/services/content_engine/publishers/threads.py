@@ -1,10 +1,12 @@
 import asyncio
 import logging
+from aiogram import Bot
 import aiohttp
 
 from bot.config import get_settings
 from bot.database.models import SocialPostVariant
 from bot.services.content_engine.publishers.base import BaseSocialPublisher
+from bot.services.content_engine.publishers.zernio_client import publish_via_webhook, publish_via_zernio
 from bot.services.content_engine.types import PublishResult, SocialPlatform
 
 logger = logging.getLogger(__name__)
@@ -13,15 +15,34 @@ logger = logging.getLogger(__name__)
 class ThreadsPublisher(BaseSocialPublisher):
     THREADS_API_VERSION = "v1.0"
 
-    def __init__(self) -> None:
+    def __init__(self, bot: Bot | None = None) -> None:
         self.settings = get_settings()
+        self.bot = bot
 
     @property
     def platform_name(self) -> str:
         return SocialPlatform.THREADS.value
 
-    def is_configured(self) -> bool:
+    def _has_meta(self) -> bool:
         return bool(self.settings.threads_access_token and self.settings.threads_user_id)
+
+    def _has_zernio(self) -> bool:
+        return bool(self.settings.zernio_api_key)
+
+    def _has_webhook(self) -> bool:
+        return bool(self.settings.social_webhook_url)
+
+    def is_configured(self) -> bool:
+        return self._has_meta() or self._has_zernio() or self._has_webhook()
+
+    def connection_label(self) -> str:
+        if self._has_meta():
+            return "🟢 подключён (Meta)"
+        if self._has_zernio():
+            return "🟢 подключён (Zernio)"
+        if self._has_webhook():
+            return "🟢 подключён (Webhook)"
+        return "🔴 не подключён"
 
     async def publish(self, variant: SocialPostVariant, dry_run: bool = False) -> PublishResult:
         if dry_run or self.settings.social_publish_dry_run:
@@ -35,7 +56,29 @@ class ThreadsPublisher(BaseSocialPublisher):
         if not self.is_configured():
             return PublishResult(
                 success=False,
-                error_message="⚠️ Threads не подключён (отсутствуют THREADS_ACCESS_TOKEN или THREADS_USER_ID)",
+                error_message=(
+                    "⚠️ Threads не подключён. Укажите ZERNIO_API_KEY (бесплатно без Meta Developer), "
+                    "SOCIAL_WEBHOOK_URL или пару THREADS_ACCESS_TOKEN + THREADS_USER_ID."
+                ),
+            )
+
+        if not self._has_meta():
+            if self._has_zernio():
+                return await publish_via_zernio(
+                    SocialPlatform.THREADS.value,
+                    variant.text,
+                    variant.image_url,
+                    api_key=self.settings.zernio_api_key or "",
+                    account_id=self.settings.zernio_threads_account_id,
+                    bot=self.bot,
+                )
+            return await publish_via_webhook(
+                self.settings.social_webhook_url or "",
+                SocialPlatform.THREADS.value,
+                variant.text,
+                variant.image_url,
+                webhook_secret=self.settings.social_webhook_secret,
+                bot=self.bot,
             )
 
         threads_user_id = self.settings.threads_user_id

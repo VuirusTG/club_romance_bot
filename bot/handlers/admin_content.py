@@ -143,8 +143,8 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
 
     tg_icon = "🟢 подключён" if tg_pub.is_configured() else "🔴 не подключён"
     vk_icon = "🟢 подключён" if vk_pub.is_configured() else "🔴 не подключён"
-    ig_icon = "🟢 подключён" if ig_pub.is_configured() else "🔴 не подключён"
-    th_icon = "🟢 подключён" if th_pub.is_configured() else "🔴 не подключён"
+    ig_icon = ig_pub.connection_label()
+    th_icon = th_pub.connection_label()
 
     img_router = ai_engine.image_router
     cf_icon = "🟢 настроен" if img_router.cloudflare_provider.is_configured() else "🔴 нет ключей"

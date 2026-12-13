@@ -1,10 +1,12 @@
 import asyncio
 import logging
+from aiogram import Bot
 import aiohttp
 
 from bot.config import get_settings
 from bot.database.models import SocialPostVariant
 from bot.services.content_engine.publishers.base import BaseSocialPublisher
+from bot.services.content_engine.publishers.zernio_client import publish_via_webhook, publish_via_zernio
 from bot.services.content_engine.types import PublishResult, SocialPlatform
 
 logger = logging.getLogger(__name__)
@@ -13,15 +15,34 @@ logger = logging.getLogger(__name__)
 class InstagramPublisher(BaseSocialPublisher):
     META_GRAPH_VERSION = "v19.0"
 
-    def __init__(self) -> None:
+    def __init__(self, bot: Bot | None = None) -> None:
         self.settings = get_settings()
+        self.bot = bot
 
     @property
     def platform_name(self) -> str:
         return SocialPlatform.INSTAGRAM.value
 
-    def is_configured(self) -> bool:
+    def _has_meta(self) -> bool:
         return bool(self.settings.meta_access_token and self.settings.instagram_business_account_id)
+
+    def _has_zernio(self) -> bool:
+        return bool(self.settings.zernio_api_key)
+
+    def _has_webhook(self) -> bool:
+        return bool(self.settings.social_webhook_url)
+
+    def is_configured(self) -> bool:
+        return self._has_meta() or self._has_zernio() or self._has_webhook()
+
+    def connection_label(self) -> str:
+        if self._has_meta():
+            return "🟢 подключён (Meta)"
+        if self._has_zernio():
+            return "🟢 подключён (Zernio)"
+        if self._has_webhook():
+            return "🟢 подключён (Webhook)"
+        return "🔴 не подключён"
 
     async def publish(self, variant: SocialPostVariant, dry_run: bool = False) -> PublishResult:
         if dry_run or self.settings.social_publish_dry_run:
@@ -35,7 +56,29 @@ class InstagramPublisher(BaseSocialPublisher):
         if not self.is_configured():
             return PublishResult(
                 success=False,
-                error_message="⚠️ Instagram не подключён (отсутствуют META_ACCESS_TOKEN или INSTAGRAM_BUSINESS_ACCOUNT_ID)",
+                error_message=(
+                    "⚠️ Instagram не подключён. Укажите ZERNIO_API_KEY (бесплатно без Meta Developer), "
+                    "SOCIAL_WEBHOOK_URL или пару META_ACCESS_TOKEN + INSTAGRAM_BUSINESS_ACCOUNT_ID."
+                ),
+            )
+
+        if not self._has_meta():
+            if self._has_zernio():
+                return await publish_via_zernio(
+                    SocialPlatform.INSTAGRAM.value,
+                    variant.text,
+                    variant.image_url,
+                    api_key=self.settings.zernio_api_key or "",
+                    account_id=self.settings.zernio_instagram_account_id,
+                    bot=self.bot,
+                )
+            return await publish_via_webhook(
+                self.settings.social_webhook_url or "",
+                SocialPlatform.INSTAGRAM.value,
+                variant.text,
+                variant.image_url,
+                webhook_secret=self.settings.social_webhook_secret,
+                bot=self.bot,
             )
 
         if not variant.image_url:

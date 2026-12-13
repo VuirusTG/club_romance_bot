@@ -418,4 +418,138 @@ def test_cloudflare_flux_image_generator():
     assert engine.cloudflare_generator.account_id == "cf_acc"
 
 
+def test_free_zernio_and_webhook_publishers_dispatch(tmp_path, monkeypatch):
+    import json
+    from bot.services.content_engine.publishers import zernio_client
+
+    img_file = tmp_path / "cover.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake_png_bytes")
+
+    calls: list[tuple[str, str, dict, object]] = []
+
+    class FakeResp:
+        def __init__(self, status: int, body: dict | str):
+            self.status = status
+            self._body = json.dumps(body) if isinstance(body, dict) else body
+
+        async def json(self, **kwargs):
+            return json.loads(self._body)
+
+        async def text(self, **kwargs):
+            return self._body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get(self, url, headers=None, **kwargs):
+            calls.append(("GET", url, headers or {}, None))
+            return FakeResp(
+                200,
+                {
+                    "accounts": [
+                        {"_id": "acc_ig_01", "platform": "instagram", "isActive": True},
+                        {"_id": "acc_th_02", "platform": "threads", "isActive": True},
+                    ]
+                },
+            )
+
+        def post(self, url, json=None, headers=None, **kwargs):
+            calls.append(("POST", url, headers or {}, json))
+            if url.endswith("/media/presign"):
+                return FakeResp(
+                    200,
+                    {
+                        "uploadUrl": "https://storage.example.com/upload/123",
+                        "publicUrl": "https://cdn.example.com/cover.png",
+                    },
+                )
+            if url.endswith("/posts"):
+                return FakeResp(201, {"post": {"_id": "zpost_777"}})
+            return FakeResp(200, {"id": "hook_post_42"})
+
+        def put(self, url, data=None, headers=None, **kwargs):
+            calls.append(("PUT", url, headers or {}, data))
+            return FakeResp(200, "")
+
+    monkeypatch.setattr(zernio_client.aiohttp, "ClientSession", FakeClientSession)
+
+    async def _run():
+        # 1. Test Zernio mode for Instagram with local file presign upload
+        mock_settings_zernio = MagicMock(
+            meta_access_token=None,
+            instagram_business_account_id=None,
+            threads_access_token=None,
+            threads_user_id=None,
+            zernio_api_key="sk_zernio_test",
+            zernio_instagram_account_id=None,
+            zernio_threads_account_id=None,
+            social_webhook_url=None,
+            social_webhook_secret=None,
+            social_publish_dry_run=False,
+        )
+        monkeypatch.setattr("bot.services.content_engine.publishers.instagram.get_settings", lambda: mock_settings_zernio)
+        monkeypatch.setattr("bot.services.content_engine.publishers.threads.get_settings", lambda: mock_settings_zernio)
+
+        ig_pub = InstagramPublisher()
+        th_pub = ThreadsPublisher()
+        assert ig_pub.is_configured() is True
+        assert th_pub.is_configured() is True
+        assert ig_pub.connection_label() == "🟢 подключён (Zernio)"
+        assert th_pub.connection_label() == "🟢 подключён (Zernio)"
+
+        ig_var = SocialPostVariant(id=1, post_id=1, platform="instagram", text="<b>Новый пост</b> по гайду!", image_url=str(img_file))
+        ig_res = await ig_pub.publish(ig_var, dry_run=False)
+        assert ig_res.success is True
+        assert ig_res.external_post_id == "zernio_zpost_777"
+
+        # Verify presign PUT did NOT forward Authorization header and stripped HTML in content
+        put_call = next(c for c in calls if c[0] == "PUT")
+        assert "Authorization" not in put_call[2]
+        post_call = next(c for c in calls if c[0] == "POST" and c[1].endswith("/posts"))
+        assert post_call[3]["content"] == "Новый пост по гайду!"
+        assert post_call[3]["platforms"] == [{"platform": "instagram", "accountId": "acc_ig_01"}]
+        assert post_call[3]["mediaItems"] == [{"type": "image", "url": "https://cdn.example.com/cover.png"}]
+
+        # 2. Test Zernio Threads text-only post
+        th_var = SocialPostVariant(id=2, post_id=1, platform="threads", text="Обсуждаем финал!", image_url=None)
+        th_res = await th_pub.publish(th_var, dry_run=False)
+        assert th_res.success is True
+        assert th_res.external_post_id == "zernio_zpost_777"
+
+        # 3. Test generic Webhook fallback mode
+        calls.clear()
+        mock_settings_hook = MagicMock(
+            meta_access_token=None,
+            instagram_business_account_id=None,
+            threads_access_token=None,
+            threads_user_id=None,
+            zernio_api_key=None,
+            zernio_instagram_account_id=None,
+            zernio_threads_account_id=None,
+            social_webhook_url="https://hook.eu2.make.com/test123",
+            social_webhook_secret="sec_abc",
+            social_publish_dry_run=False,
+        )
+        monkeypatch.setattr("bot.services.content_engine.publishers.threads.get_settings", lambda: mock_settings_hook)
+        th_hook_pub = ThreadsPublisher()
+        assert th_hook_pub.connection_label() == "🟢 подключён (Webhook)"
+        hook_res = await th_hook_pub.publish(th_var, dry_run=False)
+        assert hook_res.success is True
+        assert hook_res.external_post_id == "hook_post_42"
+        assert calls[0][1] == "https://hook.eu2.make.com/test123"
+        assert calls[0][2]["X-Webhook-Secret"] == "sec_abc"
+        assert calls[0][3]["platform"] == "threads"
+        assert calls[0][3]["text"] == "Обсуждаем финал!"
+
+    asyncio.run(_run())
 
