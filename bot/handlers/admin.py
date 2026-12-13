@@ -472,6 +472,7 @@ async def admin_sync_news_callback(callback: CallbackQuery) -> None:
         AsyncSessionFactory,
         bot=callback.bot,
         notify_admins=False,
+        seed_only_if_empty=True,
     )
     record_manual_news_report(rep)
 

@@ -441,3 +441,132 @@ def test_long_news_never_produces_truncated_duplicate_headline():
     assert fixed_title == "🎯 Интерактив «Бинго» по обновлению"
     assert not fixed_title.endswith(("...", "…"))
     assert not fixed_body.lower().startswith(fixed_title.lower())
+
+
+def test_seed_only_if_empty_prevents_cold_start_and_repeat_news(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    monkeypatch.setattr(
+        "bot.services.content_sync.get_settings",
+        lambda: MagicMock(
+            admin_id_set={999001},
+            notify_users_on_official_news=True,
+            notify_admins_on_sync_changes=True,
+        ),
+    )
+
+    async def _run():
+        db_file = tmp_path / "cold_start_news.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}", future=True)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with session_factory() as session:
+            session.add(User(telegram_id=888111, username="u1", first_name="U1", notifications_enabled=True))
+            await session.commit()
+
+        old_tg_iso = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        old_app_iso = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
+        state_html = {
+            "tg": f"""
+            <div class="tgme_widget_message_wrap">
+              <div class="tgme_widget_message" data-post="official_romanceclub/6804">
+                <div class="tgme_widget_message_text">Неделя фортуны выходит на финишную прямую!</div>
+                <time datetime="{old_tg_iso}"></time>
+              </div>
+            </div>
+            """,
+            "app": {
+                "results": [{
+                    "version": "1.0.60500",
+                    "currentVersionReleaseDate": old_app_iso,
+                    "releaseNotes": "This update brings new episodes for:\n- Heaven's Secret 3",
+                    "trackViewUrl": "https://apps.apple.com/us/app/id1300588558",
+                }]
+            },
+        }
+
+        class FakeResp:
+            def __init__(self, status, text_val="", json_val=None):
+                self.status = status
+                self._text = text_val
+                self._json = json_val
+
+            async def text(self, **kwargs):
+                return self._text
+
+            async def json(self, **kwargs):
+                return self._json
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeHttp:
+            def get(self, url, **kwargs):
+                if "official_romanceclub" in url:
+                    return FakeResp(200, text_val=state_html["tg"])
+                if "rc_official" in url:
+                    return FakeResp(200, text_val="")
+                if "itunes.apple.com" in url:
+                    return FakeResp(200, json_val=state_html["app"])
+                return FakeResp(404)
+
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+
+        # 1. Cold start on empty DB (simulates Render restart): seeds DB quietly, sends 0 alerts
+        rep1 = await ContentSyncService.check_official_news(
+            session_factory,
+            bot=bot,
+            http_session=FakeHttp(),
+            seed_only_if_empty=True,
+        )
+        assert rep1.new_updates_added == 2
+        assert bot.send_message.await_count == 0
+
+        # 2. Same posts checked again -> 0 added, 0 alerts
+        rep2 = await ContentSyncService.check_official_news(
+            session_factory,
+            bot=bot,
+            http_session=FakeHttp(),
+            seed_only_if_empty=True,
+        )
+        assert rep2.new_updates_added == 0
+        assert bot.send_message.await_count == 0
+
+        # 3. Brand-new post published in official channel AFTER startup -> 1 user + 1 admin alert
+        fresh_iso = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+        state_html["tg"] += f"""
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="official_romanceclub/6806">
+            <div class="tgme_widget_message_text">Алмазная лихорадка стартует прямо сейчас на 48 часов!</div>
+            <time datetime="{fresh_iso}"></time>
+          </div>
+        </div>
+        """
+        rep3 = await ContentSyncService.check_official_news(
+            session_factory,
+            bot=bot,
+            http_session=FakeHttp(),
+            seed_only_if_empty=True,
+        )
+        assert rep3.new_updates_added == 1
+        assert bot.send_message.await_count == 2  # 1 regular user + 1 admin
+
+        # 4. Subsequent check -> must NOT repeat post 6806
+        rep4 = await ContentSyncService.check_official_news(
+            session_factory,
+            bot=bot,
+            http_session=FakeHttp(),
+            seed_only_if_empty=True,
+        )
+        assert rep4.new_updates_added == 0
+        assert bot.send_message.await_count == 2
+
+        await engine.dispose()
+
+    asyncio.run(_run())

@@ -660,6 +660,7 @@ class ContentSyncService:
         notify_users: bool | None = None,
         notify_admins: bool | None = None,
         http_session: aiohttp.ClientSession | None = None,
+        seed_only_if_empty: bool = False,
     ) -> NewsCheckReport:
         """Checks official Romance Club channels and App Store for new game updates/news."""
         started = time.monotonic()
@@ -721,10 +722,25 @@ class ContentSyncService:
 
             # Deduplicate & save new items
             newly_inserted: list[UpdatePost] = []
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            had_existing_posts = False
+            last_cursor: datetime | None = None
+
             async with session_factory() as session:
                 existing_posts = list((await session.scalars(select(UpdatePost))).all())
+                had_existing_posts = bool(existing_posts)
+                news_state = await session.scalar(
+                    select(SyncSourceState).where(SyncSourceState.source_key == "official_news_cursor")
+                )
+                last_cursor = news_state.last_checked_at if news_state else None
+
                 existing_urls = {p.source_url for p in existing_posts if p.source_url}
                 existing_titles = {p.title.strip().lower() for p in existing_posts if p.title}
+                existing_bodies = {
+                    " ".join((p.body or "").split()).lower()[:160]
+                    for p in existing_posts
+                    if p.body
+                }
                 existing_appstore_versions = {
                     p.game_version
                     for p in existing_posts
@@ -734,6 +750,7 @@ class ContentSyncService:
                 # Insert oldest first so newest ends up on top
                 for item in sorted(fetched_items, key=lambda x: x.created_at):
                     title_low = item.title.strip().lower()
+                    raw_body_key = " ".join((item.body or "").split()).lower()[:160]
                     is_appstore = "app store" in item.source_name.lower()
 
                     if is_appstore and item.game_version and item.game_version in existing_appstore_versions:
@@ -741,6 +758,8 @@ class ContentSyncService:
                     if not is_appstore and item.source_url and "/s/" not in item.source_url and item.source_url in existing_urls:
                         continue
                     if title_low in existing_titles:
+                        continue
+                    if raw_body_key and raw_body_key in existing_bodies:
                         continue
 
                     post_title = item.title
@@ -753,7 +772,11 @@ class ContentSyncService:
                         )
                         if post_title.strip().lower() in existing_titles:
                             continue
+                        polished_body_key = " ".join((post_body or "").split()).lower()[:160]
+                        if polished_body_key and polished_body_key in existing_bodies:
+                            continue
 
+                    post_body_key = " ".join((post_body or "").split()).lower()[:160]
                     post = UpdatePost(
                         title=post_title[:255],
                         body=post_body,
@@ -767,25 +790,56 @@ class ContentSyncService:
                     newly_inserted.append(post)
                     existing_titles.add(title_low)
                     existing_titles.add(post_title.strip().lower())
+                    if post_body_key:
+                        existing_bodies.add(post_body_key)
                     if item.source_url:
                         existing_urls.add(item.source_url)
                     if is_appstore and item.game_version:
                         existing_appstore_versions.add(item.game_version)
 
+                if news_state is None:
+                    news_state = SyncSourceState(
+                        source_key="official_news_cursor",
+                        source_url="https://t.me/s/official_romanceclub",
+                        content_hash="v1",
+                        last_checked_at=now_utc,
+                        last_updated_at=now_utc if newly_inserted else None,
+                        last_status="ok",
+                    )
+                    session.add(news_state)
+                else:
+                    news_state.last_checked_at = now_utc
+                    if newly_inserted:
+                        news_state.last_updated_at = now_utc
+
                 if newly_inserted:
-                    await session.commit()
                     report.new_updates_added = len(newly_inserted)
                     report.new_titles = [p.title for p in newly_inserted]
 
-            # Notifications for fresh updates (within last 72h so initial backfill doesn't spam)
-            if bot and newly_inserted:
-                cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=72)
-                fresh_posts = [p for p in newly_inserted if (p.created_at or cutoff) >= cutoff]
+                await session.commit()
 
-                if do_notify_users and fresh_posts:
-                    await cls._notify_users_official_news(session_factory, bot, fresh_posts)
-                if do_notify_admins:
-                    await cls._notify_admins_news_report(bot, report)
+            # Notifications ONLY for newly published posts (never repeat already-seen backlog on cold start)
+            if bot and newly_inserted:
+                if seed_only_if_empty and (not had_existing_posts or last_cursor is None):
+                    fresh_posts = []
+                else:
+                    if had_existing_posts and last_cursor is not None:
+                        cutoff = max(last_cursor - timedelta(minutes=2), now_utc - timedelta(hours=24))
+                    else:
+                        cutoff = now_utc - timedelta(hours=6)
+                    fresh_posts = [p for p in newly_inserted if (p.created_at or now_utc) >= cutoff]
+
+                if fresh_posts:
+                    if do_notify_users:
+                        await cls._notify_users_official_news(session_factory, bot, fresh_posts)
+                    if do_notify_admins:
+                        admin_report = NewsCheckReport(
+                            sources_checked=report.sources_checked,
+                            posts_fetched=report.posts_fetched,
+                            new_updates_added=len(fresh_posts),
+                            new_titles=[p.title for p in fresh_posts],
+                        )
+                        await cls._notify_admins_news_report(bot, admin_report)
 
         report.duration_seconds = round(time.monotonic() - started, 2)
         return report
@@ -977,7 +1031,9 @@ class AutoSyncScheduler:
             if settings.auto_sync_enabled:
                 try:
                     self.last_news_report = await ContentSyncService.check_official_news(
-                        self.session_factory, bot=self.bot
+                        self.session_factory,
+                        bot=self.bot,
+                        seed_only_if_empty=True,
                     )
                 except asyncio.CancelledError:
                     break
