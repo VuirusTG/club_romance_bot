@@ -13,11 +13,11 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Inli
 
 from bot.config import get_settings
 from bot.database.database import AsyncSessionFactory
-from bot.database.models import Story
+from bot.database.models import Character, Choice, Episode, Season, Story
 from bot.database.repositories import content, social
 from bot.handlers.common import ensure_user_from_callback, ensure_user_from_message
 from bot.services.content_engine.ai_generator import ContentAIEngine
-from bot.services.content_engine.art_director import ArtDirector
+from bot.services.content_engine.art_director import ArtDirector, VisualConcept
 from bot.services.content_engine.content_strategist import ContentStrategist, TopicSignalCandidate
 from bot.services.content_engine.image_providers import upload_image_to_cdn
 from bot.services.content_engine.publishers import (
@@ -31,7 +31,7 @@ from bot.services.content_engine.text_overlay import overlay_post_typography
 from bot.services.content_engine.topic_generator import AutoContentSuggester, TopicIdea
 from bot.services.content_engine.types import PostStatus, SocialPlatform, VariantStatus
 from bot.states.states import state_storage
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -124,6 +124,7 @@ async def _content_home_payload() -> tuple[str, InlineKeyboardMarkup]:
     kb = _menu([
         [_btn("🔥 Стратег Трендов (AI Signals)", "admin:content:trends")],
         [_btn("✨ Автопилот тем из базы", "admin:content:auto_ideas")],
+        [_btn("📚 Пост + Арт из базы БД", "admin:content:db_stories:1")],
         [_btn("🎨 Сгенерировать фото (AI)", "admin:content:gen_image")],
         [_btn("💡 Создать по теме (1 шаг)", "admin:content:smart_create"), _btn("🛠 По шагам", "admin:content:create")],
         [_btn(f"📝 Черновики ({overview['drafts']})", f"admin:content:list:{PostStatus.DRAFT.value}:1"), _btn(f"📅 Запланированные ({overview['scheduled']})", f"admin:content:list:{PostStatus.SCHEDULED.value}:1")],
@@ -1001,21 +1002,18 @@ def _build_standalone_image_kb(img_key: str, image_url: str | None = None) -> In
     return _menu(rows)
 
 
-async def _run_standalone_image_gen(query: str, apply_overlay: bool = False) -> tuple[str | None, str | None, str, str | None]:
-    """Generates an AI image from a free-form Russian or English prompt.
-
-    Returns (img_key, final_url_or_path, prompt_used, error_message).
-    """
-    has_cyrillic = bool(re.search(r"[а-яА-ЯёЁ]", query))
-    concept = ArtDirector.create_concept(topic=query, text=query)
-    if has_cyrillic:
-        prompt_to_use = concept.final_prompt
-    else:
-        prompt_to_use = (
-            f"{query.strip()}, vertical 4:5 visual novel romantic CG cutscene, "
-            "highly detailed digital painting, cinematic lighting, clean composition, no text, no watermark"
-        )
-
+async def _run_image_generation_from_concept(
+    query: str,
+    concept: VisualConcept,
+    *,
+    prompt_override: str | None = None,
+    apply_overlay: bool = False,
+    story_id: int | None = None,
+    character_id: int | None = None,
+    scene_type: str = "",
+) -> tuple[str | None, str | None, str, str | None]:
+    """Generates and caches an AI image from a prepared VisualConcept."""
+    prompt_to_use = prompt_override or concept.final_prompt
     img_res = await ai_engine.generate_image(
         prompt=prompt_to_use,
         concept=concept if apply_overlay else None,
@@ -1038,8 +1036,29 @@ async def _run_standalone_image_gen(query: str, apply_overlay: bool = False) -> 
         "story": concept.target_story or "",
         "badge": concept.badge or "",
         "headline": concept.headline or query[:75],
+        "story_id": str(story_id) if story_id else "",
+        "character_id": str(character_id) if character_id else "",
+        "scene_type": scene_type,
     }
     return img_key, final_img, prompt_to_use, None
+
+
+async def _run_standalone_image_gen(query: str, apply_overlay: bool = False) -> tuple[str | None, str | None, str, str | None]:
+    """Generates an AI image from a free-form Russian or English prompt."""
+    has_cyrillic = bool(re.search(r"[а-яА-ЯёЁ]", query))
+    concept = ArtDirector.create_concept(topic=query, text=query)
+    prompt_override = None
+    if not has_cyrillic:
+        prompt_override = (
+            f"{query.strip()}, vertical 4:5 visual novel romantic CG cutscene, "
+            "highly detailed digital painting, cinematic lighting, clean composition, no text, no watermark"
+        )
+    return await _run_image_generation_from_concept(
+        query,
+        concept,
+        prompt_override=prompt_override,
+        apply_overlay=apply_overlay,
+    )
 
 
 async def _send_generated_photo_result(
@@ -1077,7 +1096,10 @@ async def content_gen_image_start(callback: CallbackQuery) -> None:
         "• <code>Амен в древнем египетском храме</code>\n"
         "• <code>Романтическая сцена в Кали: Пламя Сансары</code>\n\n"
         "Бот сгенерирует арт в стиле Клуба Романтики, а затем вы сможете сразу создать с ним пост!",
-        reply_markup=_menu([[_btn("❌ Отмена", "admin:content:home")]]),
+        reply_markup=_menu([
+            [_btn("📚 Выбрать историю/персонажа из БД", "admin:content:db_stories:1")],
+            [_btn("❌ Отмена", "admin:content:home")],
+        ]),
     )
     await callback.answer()
 
@@ -1096,7 +1118,28 @@ async def content_regen_standalone_image(callback: CallbackQuery) -> None:
     if not callback.message:
         return
     wait_msg = await callback.message.answer("🎨 Генерирую новый вариант фото...")
-    new_key, final_img, prompt_used, err = await _run_standalone_image_gen(cached["query"], apply_overlay=False)
+    if cached.get("story_id"):
+        async with AsyncSessionFactory() as session:
+            built = await AutoContentSuggester.build_image_concept_from_db(
+                session,
+                int(cached["story_id"]),
+                character_id=int(cached["character_id"]) if cached.get("character_id") else None,
+                scene_type=cached.get("scene_type") or "story",
+            )
+        if built:
+            _, _, concept = built
+            new_key, final_img, prompt_used, err = await _run_image_generation_from_concept(
+                cached["query"],
+                concept,
+                apply_overlay=False,
+                story_id=int(cached["story_id"]),
+                character_id=int(cached["character_id"]) if cached.get("character_id") else None,
+                scene_type=cached.get("scene_type") or "story",
+            )
+        else:
+            new_key, final_img, prompt_used, err = await _run_standalone_image_gen(cached["query"], apply_overlay=False)
+    else:
+        new_key, final_img, prompt_used, err = await _run_standalone_image_gen(cached["query"], apply_overlay=False)
     if not new_key or not final_img:
         await _safe_edit_text(
             wait_msg,
@@ -1157,7 +1200,18 @@ async def content_post_from_standalone_image(callback: CallbackQuery) -> None:
     wait_msg = await callback.message.answer("⏳ Создаю пост и прикрепляю сгенерированное фото...")
     try:
         async with AsyncSessionFactory() as session:
-            idea = await AutoContentSuggester.expand_user_query(session, cached["query"])
+            if cached.get("story_id"):
+                char_id_val = int(cached["character_id"]) if cached.get("character_id") else None
+                idea = await AutoContentSuggester.build_post_idea_for_story(
+                    session,
+                    int(cached["story_id"]),
+                    category="favorite" if char_id_val else "auto",
+                    character_id=char_id_val,
+                )
+            else:
+                idea = None
+            if not idea:
+                idea = await AutoContentSuggester.expand_user_query(session, cached["query"])
             post_id = await _create_post_from_idea(
                 session,
                 callback.from_user.id,
@@ -1395,3 +1449,306 @@ async def content_fsm_message_handler(message: Message) -> None:
             text_p, kb_p = payload
             await message.answer(text_p, reply_markup=kb_p)
         return
+
+
+# --- Database-Driven Post & Image Generator ---
+
+async def _db_stories_payload(session: AsyncSession, page: int = 1, page_size: int = 8) -> tuple[str, InlineKeyboardMarkup]:
+    total = int((await session.scalar(select(func.count(Story.id)).where(Story.is_published.is_(True)))) or 0)
+    if total == 0:
+        total = int((await session.scalar(select(func.count(Story.id)))) or 0)
+        base_stmt = select(Story).order_by(Story.views_count.desc(), Story.id.desc())
+    else:
+        base_stmt = select(Story).where(Story.is_published.is_(True)).order_by(Story.views_count.desc(), Story.id.desc())
+
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(1, min(page, total_pages))
+    stories = list((await session.scalars(base_stmt.offset((page - 1) * page_size).limit(page_size))).all())
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [_btn(f"📖 {st.title}", f"admin:content:db_story:{st.id}")] for st in stories
+    ]
+    if total_pages > 1:
+        rows.append([
+            _btn("⬅️", f"admin:content:db_stories:{max(1, page - 1)}"),
+            _btn(f"{page}/{total_pages}", "admin:content:db_noop"),
+            _btn("➡️", f"admin:content:db_stories:{min(total_pages, page + 1)}"),
+        ])
+    rows.append([_btn("🎲 Случайный пост + фото из БД", "admin:content:instant_random")])
+    rows.append([_btn("🔙 К контенту", "admin:content:home")])
+
+    text = (
+        "📚 <b>Генерация постов и картинок из базы бота</b>\n\n"
+        f"Историй в каталоге: <b>{total}</b> (стр. {page}/{total_pages}).\n"
+        "Выберите историю — бот достанет реальные серии, цены выборов в алмазах, статы и персонажей из базы, "
+        "сделает пост и сгенерирует подходящий арт:"
+    )
+    return text, _menu(rows)
+
+
+async def _db_story_detail_payload(session: AsyncSession, story_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
+    story = await session.get(Story, story_id)
+    if not story:
+        return None
+    ctx = await AutoContentSuggester.mine_story_db_context(session, story)
+    latest_line = ""
+    if ctx["latest_season"] and ctx["latest_episode"]:
+        ep_t = f" «{ctx['latest_episode_title']}»" if ctx["latest_episode_title"] else ""
+        latest_line = f"\n• Крайняя серия в БД: <b>{ctx['latest_season']} сез. {ctx['latest_episode']} сер.{html.escape(ep_t)}</b>"
+
+    text = (
+        f"📖 <b>{html.escape(story.title)}</b>\n"
+        f"<i>{html.escape(story.genre or 'Интерактивная новелла')}</i>\n\n"
+        f"• Сезонов: <b>{ctx['seasons_count']}</b> | Серий: <b>{ctx['episodes_count']}</b>\n"
+        f"• Выборов в гайде: <b>{ctx['choices_count']}</b> (платных: {ctx['paid_choices_count']}, ~{ctx['total_diamonds']} 💎)\n"
+        f"• Персонажей в БД: <b>{len(ctx['characters'])}</b> (фаворитов: {len(ctx['love_interests'])})"
+        f"{latest_line}\n\n"
+        "Выберите, что сгенерировать на основе данных из БД:"
+    )
+    rows = [
+        [_btn("✨ Авто-пост + фото (из БД)", f"admin:content:db_gen_post:{story.id}:auto")],
+        [
+            _btn("💎 Алмазы и траты", f"admin:content:db_gen_post:{story.id}:diamonds"),
+            _btn("⚖️ Статы и баланс", f"admin:content:db_gen_post:{story.id}:stats"),
+        ],
+        [
+            _btn("🎬 Свежая серия", f"admin:content:db_gen_post:{story.id}:latest_episode"),
+            _btn("🎭 Сложный выбор", f"admin:content:db_gen_post:{story.id}:dilemma"),
+        ],
+        [
+            _btn("📖 Обзор новеллы", f"admin:content:db_gen_post:{story.id}:overview"),
+            _btn("❤️ Пост про фаворита", f"admin:content:db_chars:{story.id}:post"),
+        ],
+        [
+            _btn("🎨 Картинка (история)", f"admin:content:db_gen_img:{story.id}:story"),
+            _btn("🖼 Картинка (персонаж)", f"admin:content:db_chars:{story.id}:image"),
+        ],
+        [_btn("🔙 К списку историй", "admin:content:db_stories:1"), _btn("🏠 Контент", "admin:content:home")],
+    ]
+    return text, _menu(rows)
+
+
+async def _db_characters_payload(
+    session: AsyncSession,
+    story_id: int,
+    mode: str = "post",
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    story = await session.get(Story, story_id)
+    if not story:
+        return None
+    ctx = await AutoContentSuggester.mine_story_db_context(session, story)
+    chars: list[Character] = ctx["characters"]
+    if not chars:
+        return None
+
+    is_image_mode = mode == "image"
+    action_prefix = "admin:content:db_gen_char_img" if is_image_mode else "admin:content:db_gen_char_post"
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in chars[:16]:
+        icon = "❤️" if ch.is_love_interest else "👤"
+        rows.append([_btn(f"{icon} {ch.name}", f"{action_prefix}:{story.id}:{ch.id}")])
+    rows.append([_btn("🔙 К истории", f"admin:content:db_story:{story.id}"), _btn("🏠 Контент", "admin:content:home")])
+
+    purpose = "генерации картинки для поста" if is_image_mode else "генерации поста и арта"
+    text = (
+        f"👥 <b>Персонажи истории «{html.escape(story.title)}»</b>\n\n"
+        f"Всего в базе: <b>{len(chars)}</b>.\n"
+        f"Выберите персонажа для {purpose}:"
+    )
+    return text, _menu(rows)
+
+
+@router.callback_query(F.data == "admin:content:db_noop")
+async def content_db_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:content:db_stories:"))
+async def content_db_stories_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    page = int(callback.data.split(":")[3])
+    async with AsyncSessionFactory() as session:
+        text, kb = await _db_stories_payload(session, page=page)
+    await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:content:db_story:"))
+async def content_db_story_detail_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    story_id = int(callback.data.split(":")[3])
+    async with AsyncSessionFactory() as session:
+        payload = await _db_story_detail_payload(session, story_id)
+    if not payload:
+        await callback.answer("История не найдена в базе.", show_alert=True)
+        return
+    await _safe_edit_text(callback.message, payload[0], reply_markup=payload[1])
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:content:db_chars:"))
+async def content_db_chars_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    _, _, _, story_id_str, mode = callback.data.split(":")
+    story_id = int(story_id_str)
+    async with AsyncSessionFactory() as session:
+        payload = await _db_characters_payload(session, story_id, mode=mode)
+    if not payload:
+        await callback.answer("Персонажи для этой истории пока не добавлены в базу.", show_alert=True)
+        return
+    await _safe_edit_text(callback.message, payload[0], reply_markup=payload[1])
+    await callback.answer()
+
+
+async def _handle_db_post_generation(
+    callback: CallbackQuery,
+    story_id: int,
+    *,
+    category: str = "auto",
+    character_id: int | None = None,
+) -> None:
+    await callback.answer("Собираю данные из БД и генерирую пост + арт...")
+    await _safe_edit_text(
+        callback.message,
+        "⏳ <b>Генерирую пост и картинку по базе бота...</b>\n"
+        "<i>Достаю серии, выборы, статы и формирую иллюстрацию.</i>",
+    )
+    try:
+        async with AsyncSessionFactory() as session:
+            idea = await AutoContentSuggester.build_post_idea_for_story(
+                session,
+                story_id,
+                category=category,
+                character_id=character_id,
+            )
+            if not idea:
+                await _safe_edit_text(
+                    callback.message,
+                    "❌ История не найдена в базе.",
+                    reply_markup=_menu([[_btn("🔙 К историям", "admin:content:db_stories:1")]]),
+                )
+                return
+            post_id = await _create_post_from_idea(session, callback.from_user.id, idea)
+
+        payload = await _post_preview_payload(post_id)
+        if payload and callback.message:
+            text, kb = payload
+            await _safe_edit_text(callback.message, text, reply_markup=kb)
+            await _send_art_preview(callback.message, post_id)
+    except Exception as e:
+        logger.exception("Failed DB post generation story=%s cat=%s: %s", story_id, category, e)
+        await _safe_edit_text(
+            callback.message,
+            f"❌ <b>Ошибка генерации поста из БД:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К истории", f"admin:content:db_story:{story_id}")]]),
+        )
+
+
+@router.callback_query(F.data.startswith("admin:content:db_gen_post:"))
+async def content_db_gen_post_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    _, _, _, story_id_str, category = callback.data.split(":")
+    await _handle_db_post_generation(callback, int(story_id_str), category=category)
+
+
+@router.callback_query(F.data.startswith("admin:content:db_gen_char_post:"))
+async def content_db_gen_char_post_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    _, _, _, story_id_str, char_id_str = callback.data.split(":")
+    await _handle_db_post_generation(
+        callback,
+        int(story_id_str),
+        category="favorite",
+        character_id=int(char_id_str),
+    )
+
+
+async def _handle_db_image_generation(
+    callback: CallbackQuery,
+    story_id: int,
+    *,
+    character_id: int | None = None,
+    scene_type: str = "story",
+) -> None:
+    await callback.answer("Генерирую картинку по базе данных...")
+    if not callback.message:
+        return
+    wait_msg = await callback.message.answer("🎨 Генерирую картинку для поста по данным из базы бота...")
+    try:
+        async with AsyncSessionFactory() as session:
+            built = await AutoContentSuggester.build_image_concept_from_db(
+                session,
+                story_id,
+                character_id=character_id,
+                scene_type=scene_type,
+            )
+        if not built:
+            await _safe_edit_text(
+                wait_msg,
+                "❌ История не найдена в базе.",
+                reply_markup=_menu([[_btn("🔙 К историям", "admin:content:db_stories:1")]]),
+            )
+            return
+
+        story, character, concept = built
+        query_label = f"{story.title} — {character.name}" if character else story.title
+        img_key, final_img, prompt_used, err = await _run_image_generation_from_concept(
+            query_label,
+            concept,
+            apply_overlay=False,
+            story_id=story.id,
+            character_id=character.id if character else None,
+            scene_type=scene_type,
+        )
+        if not img_key or not final_img:
+            await _safe_edit_text(
+                wait_msg,
+                f"⚠️ <b>Ошибка генерации фото из БД:</b>\n<code>{html.escape((err or '')[:300])}</code>",
+                reply_markup=_menu([[_btn("🔙 К истории", f"admin:content:db_story:{story_id}")]]),
+            )
+            return
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        await _send_generated_photo_result(callback.message, img_key, final_img, query_label, prompt_used)
+    except Exception as e:
+        logger.exception("Failed DB image generation story=%s char=%s: %s", story_id, character_id, e)
+        await _safe_edit_text(
+            wait_msg,
+            f"❌ <b>Ошибка генерации картинки из БД:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К истории", f"admin:content:db_story:{story_id}")]]),
+        )
+
+
+@router.callback_query(F.data.startswith("admin:content:db_gen_img:"))
+async def content_db_gen_img_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    _, _, _, story_id_str, scene_type = callback.data.split(":")
+    await _handle_db_image_generation(callback, int(story_id_str), scene_type=scene_type)
+
+
+@router.callback_query(F.data.startswith("admin:content:db_gen_char_img:"))
+async def content_db_gen_char_img_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    _, _, _, story_id_str, char_id_str = callback.data.split(":")
+    await _handle_db_image_generation(
+        callback,
+        int(story_id_str),
+        character_id=int(char_id_str),
+        scene_type="romance",
+    )

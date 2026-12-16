@@ -89,6 +89,7 @@ def test_content_home_has_new_autopilot_buttons():
         text, kb = await _content_home_payload()
         callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
         assert "admin:content:auto_ideas" in callbacks
+        assert "admin:content:db_stories:1" in callbacks
         assert "admin:content:smart_create" in callbacks
     asyncio.run(_test())
 
@@ -129,5 +130,134 @@ def test_auto_image_url_in_variants():
         for plat, var in res.variants.items():
             assert var.image_url == res.image_url
             assert len(var.image_prompt) > 0
+    asyncio.run(_test())
+
+
+def test_db_story_post_and_image_generation_mines_real_db_facts(tmp_path):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from bot.database.models import Base, Character, Choice, Episode, Parameter, RomanceRoute, Season, Story
+    from bot.handlers.admin_content import (
+        _db_characters_payload,
+        _db_stories_payload,
+        _db_story_detail_payload,
+    )
+
+    async def _test():
+        db_file = tmp_path / "db_gen_test.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}", future=True)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sf = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with sf() as session:
+            st = Story(
+                title="Тайна Алого Ордена",
+                slug="tayna-alogo-ordena",
+                description="Мрачный детектив о тайном обществе и запретной любви.",
+                genre="Детектив, Мистика",
+                is_published=True,
+                views_count=500,
+            )
+            session.add(st)
+            await session.flush()
+
+            s1 = Season(story_id=st.id, number=1, title="Сезон 1")
+            s2 = Season(story_id=st.id, number=2, title="Сезон 2")
+            session.add_all([s1, s2])
+            await session.flush()
+
+            ep = Episode(season_id=s2.id, number=4, title="Бал в особняке", is_published=True)
+            session.add(ep)
+            await session.flush()
+
+            session.add_all([
+                Parameter(story_id=st.id, title="Хладнокровие"),
+                Parameter(story_id=st.id, title="Дерзость"),
+            ])
+            ch = Character(
+                story_id=st.id,
+                name="Дамиан Кроу",
+                description="Загадочный инквизитор с серебристыми глазами и шрамом.",
+                facts="Хранит старинное кольцо Ордена.",
+                is_love_interest=True,
+            )
+            session.add(ch)
+            await session.flush()
+
+            session.add(RomanceRoute(
+                story_id=st.id,
+                character_id=ch.id,
+                title="Ветка с Дамианом",
+                advice="Соглашайтесь на ночную встречу на крыше и не выдавайте его тайну.",
+                important_choices="Сцена в библиотеке во 2 сезоне.",
+            ))
+            session.add(Choice(
+                episode_id=ep.id,
+                order_index=1,
+                scene_title="Танец в бальном зале",
+                text="Пригласить Дамиана на откровенный разговор",
+                recommended_option="Открыть тайный архив вместе",
+                cost_diamonds=95,
+                parameter_changes="+2 Хладнокровие",
+                consequence="Укрепит доверие Дамиана перед финалом.",
+                is_critical=True,
+            ))
+            await session.commit()
+
+            # 1. Verify real DB diamond post mining
+            dia_idea = await AutoContentSuggester.build_post_idea_for_story(session, st.id, category="diamonds")
+            assert dia_idea is not None
+            assert "95 💎" in dia_idea.facts or "95 💎" in dia_idea.main_point
+            assert "2 сезон 4 серия" in dia_idea.facts
+
+            # 2. Verify real DB stats post mining
+            stat_idea = await AutoContentSuggester.build_post_idea_for_story(session, st.id, category="stats")
+            assert stat_idea is not None
+            assert "Хладнокровие" in stat_idea.topic
+            assert "Дерзость" in stat_idea.topic
+
+            # 3. Verify latest episode post mining
+            ep_idea = await AutoContentSuggester.build_post_idea_for_story(session, st.id, category="latest_episode")
+            assert ep_idea is not None
+            assert "2.4" in ep_idea.title
+            assert "Бал в особняке" in ep_idea.main_point
+
+            # 4. Verify character + romance route mining
+            char_idea = await AutoContentSuggester.build_post_idea_for_story(
+                session, st.id, category="favorite", character_id=ch.id
+            )
+            assert char_idea is not None
+            assert "Дамиан Кроу" in char_idea.topic
+            assert "ночную встречу на крыше" in char_idea.facts
+
+            # 5. Verify DB image concept incorporates story and custom DB character traits
+            built = await AutoContentSuggester.build_image_concept_from_db(
+                session, st.id, character_id=ch.id, scene_type="romance"
+            )
+            assert built is not None
+            _, ret_char, concept = built
+            assert ret_char is not None and ret_char.id == ch.id
+            assert "Дамиан Кроу" in concept.final_prompt
+            assert "инквизитор" in concept.final_prompt.lower()
+
+            # 6. Verify admin UI payloads
+            list_txt, list_kb = await _db_stories_payload(session, page=1)
+            assert "Тайна Алого Ордена" in [b.text.lstrip("📖 ") for r in list_kb.inline_keyboard for b in r]
+
+            det = await _db_story_detail_payload(session, st.id)
+            assert det is not None
+            assert "95 💎" in det[0]
+            det_cbs = [b.callback_data for r in det[1].inline_keyboard for b in r]
+            assert f"admin:content:db_gen_post:{st.id}:auto" in det_cbs
+            assert f"admin:content:db_gen_img:{st.id}:story" in det_cbs
+            assert f"admin:content:db_chars:{st.id}:image" in det_cbs
+
+            chars_pl = await _db_characters_payload(session, st.id, mode="image")
+            assert chars_pl is not None
+            char_cbs = [b.callback_data for r in chars_pl[1].inline_keyboard for b in r]
+            assert f"admin:content:db_gen_char_img:{st.id}:{ch.id}" in char_cbs
+
+        await engine.dispose()
+
     asyncio.run(_test())
 
