@@ -130,11 +130,24 @@ class InstagramPublisher(BaseSocialPublisher):
                             raw_response=str(pub_data),
                         )
                     media_id = pub_data.get("id")
+                    permalink = None
+                    if media_id:
+                        try:
+                            async with session.get(
+                                f"https://graph.facebook.com/{self.META_GRAPH_VERSION}/{media_id}",
+                                params={"fields": "permalink", "access_token": access_token},
+                                timeout=aiohttp.ClientTimeout(total=8),
+                            ) as p_resp:
+                                if p_resp.status == 200:
+                                    permalink = (await p_resp.json()).get("permalink")
+                        except Exception:
+                            pass
                     return PublishResult(
                         success=True,
                         external_post_id=str(media_id),
                         is_dry_run=False,
                         raw_response=str(pub_data),
+                        post_url=permalink,
                     )
 
         except Exception as e:

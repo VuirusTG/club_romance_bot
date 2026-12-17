@@ -91,10 +91,21 @@ class TelegramPublisher(BaseSocialPublisher):
                     text=variant.text,
                     parse_mode=ParseMode.HTML,
                 )
+            chat_username = getattr(getattr(msg, "chat", None), "username", None)
+            if chat_username:
+                post_url = f"https://t.me/{chat_username}/{msg.message_id}"
+            elif isinstance(channel_id, str) and channel_id.startswith("@"):
+                post_url = f"https://t.me/{channel_id.lstrip('@')}/{msg.message_id}"
+            elif str(channel_id).startswith("-100"):
+                post_url = f"https://t.me/c/{str(channel_id)[4:]}/{msg.message_id}"
+            else:
+                post_url = None
+
             return PublishResult(
                 success=True,
                 external_post_id=str(msg.message_id),
                 is_dry_run=False,
+                post_url=post_url,
             )
         except Exception as e:
             logger.error(f"Failed to publish to Telegram channel: {e}", exc_info=True)

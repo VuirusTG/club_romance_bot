@@ -29,7 +29,7 @@ from bot.services.content_engine.publishers import (
 from bot.services.content_engine.scheduler import dispatch_post, get_platform_publishers
 from bot.services.content_engine.text_overlay import overlay_post_typography
 from bot.services.content_engine.topic_generator import AutoContentSuggester, TopicIdea
-from bot.services.content_engine.types import PostStatus, SocialPlatform, VariantStatus
+from bot.services.content_engine.types import PostStatus, PublishResult, SocialPlatform, VariantStatus
 from bot.states.states import state_storage
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -123,7 +123,6 @@ async def _content_home_payload() -> tuple[str, InlineKeyboardMarkup]:
     )
     kb = _menu([
         [_btn("🔥 Стратег Трендов (AI Signals)", "admin:content:trends")],
-        [_btn("✨ Автопилот тем из базы", "admin:content:auto_ideas")],
         [_btn("📚 Пост + Арт из базы БД", "admin:content:db_stories:1")],
         [_btn("🎨 Сгенерировать фото (AI)", "admin:content:gen_image")],
         [_btn("💡 Создать по теме (1 шаг)", "admin:content:smart_create"), _btn("🛠 По шагам", "admin:content:create")],
@@ -244,19 +243,21 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
     retry_buttons: list[InlineKeyboardButton] = []
 
     for v in post.variants:
-        status_icon = "✅" if v.status == VariantStatus.PUBLISHED.value else ("❌" if v.status == VariantStatus.FAILED.value else "📝")
+        has_err = bool(v.error_message) and v.status != VariantStatus.PUBLISHED.value
+        status_icon = "✅" if v.status == VariantStatus.PUBLISHED.value else ("❌" if (v.status == VariantStatus.FAILED.value or has_err) else "📝")
         plat_title = v.platform.upper()
         # Strip HTML tags before truncating so preview never breaks Telegram HTML entity parsing
         text_preview = _strip_html_tags(v.text)
         if len(text_preview) > 280:
             text_preview = text_preview[:277] + "..."
-        lines.append(f"\n{status_icon} <b>{plat_title}</b> ({html.escape(v.status)}):\n{html.escape(text_preview)}")
+        status_label = f"ошибка, попытка {v.retry_count}/3" if (has_err and v.status != VariantStatus.FAILED.value) else v.status
+        lines.append(f"\n{status_icon} <b>{plat_title}</b> ({html.escape(status_label)}):\n{html.escape(text_preview)}")
         if v.error_message:
             lines.append(f"⚠️ <i>Ошибка: {html.escape(v.error_message[:200])}</i>")
 
         edit_buttons.append(_btn(f"✏️ {plat_title}", f"admin:content:edit_var:{v.id}"))
 
-        if v.status == VariantStatus.FAILED.value:
+        if v.status == VariantStatus.FAILED.value or has_err:
             retry_buttons.append(_btn(f"🔄 Повторить {plat_title}", f"admin:content:retry:{post.id}:{v.platform}"))
 
     # Image Prompt & Generated Art
@@ -786,6 +787,102 @@ async def content_schedule_prompt_callback(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+_PLATFORM_LABELS = {
+    SocialPlatform.TELEGRAM.value: "Telegram",
+    SocialPlatform.VK.value: "ВКонтакте",
+    SocialPlatform.INSTAGRAM.value: "Instagram",
+    SocialPlatform.THREADS.value: "Threads",
+}
+
+
+def _resolve_published_post_url(variant, res: PublishResult | None) -> str | None:
+    """Returns direct post URL from PublishResult or reconstructs it from external_post_id."""
+    if res and res.post_url:
+        return res.post_url
+    ext_id = (res.external_post_id if res else None) or variant.external_post_id or ""
+    if not ext_id or ext_id.startswith("dry_run"):
+        return None
+    if variant.platform == SocialPlatform.VK.value and "_" in ext_id and not ext_id.startswith("zernio_"):
+        return f"https://vk.com/wall{ext_id}"
+    if variant.platform == SocialPlatform.TELEGRAM.value and ext_id.isdigit():
+        curr_ch = (get_settings().telegram_channel_id or "").strip()
+        if curr_ch.startswith("@"):
+            return f"https://t.me/{curr_ch.lstrip('@')}/{ext_id}"
+        if curr_ch.startswith("-100"):
+            return f"https://t.me/c/{curr_ch[4:]}/{ext_id}"
+    return None
+
+
+def _build_publish_results_report(
+    post,
+    results: dict[str, PublishResult],
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Formats a summary report of per-network publication outcomes and links."""
+    lines = [
+        f"📊 <b>Результаты публикации поста #{post.id}</b>",
+        f"📝 <i>{html.escape(post.topic)}</i>",
+        "",
+    ]
+    retry_buttons: list[InlineKeyboardButton] = []
+
+    for v in post.variants:
+        res = results.get(v.platform)
+        label = _PLATFORM_LABELS.get(v.platform, v.platform.upper())
+        if v.status == VariantStatus.PUBLISHED.value or (res and res.success):
+            dry_badge = " <code>[DRY-RUN]</code>" if (res and res.is_dry_run) else ""
+            post_url = _resolve_published_post_url(v, res)
+            if post_url:
+                lines.append(
+                    f"✅ <b>{label}</b> — опубликовано{dry_badge}\n"
+                    f"   🔗 <a href=\"{html.escape(post_url)}\">Открыть пост</a>"
+                )
+            else:
+                ext_id = (res.external_post_id if res else None) or v.external_post_id or "ok"
+                lines.append(
+                    f"✅ <b>{label}</b> — опубликовано{dry_badge}\n"
+                    f"   🆔 <code>{html.escape(str(ext_id))}</code>"
+                )
+        else:
+            err = (res.error_message if res and res.error_message else v.error_message) or "Не удалось опубликовать"
+            lines.append(
+                f"❌ <b>{label}</b> — ошибка публикации\n"
+                f"   ⚠️ <i>{html.escape(err[:240])}</i>"
+            )
+            retry_buttons.append(_btn(f"🔄 Повторить {v.platform.upper()}", f"admin:content:retry:{post.id}:{v.platform}"))
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(retry_buttons), 2):
+        rows.append(retry_buttons[i:i + 2])
+    rows.append([
+        _btn("📄 Карточка поста", f"admin:content:post:{post.id}"),
+        _btn("📱 К контенту", "admin:content:home"),
+    ])
+    return "\n".join(lines), _menu(rows)
+
+
+async def _send_publish_report_and_replace_old(
+    callback: CallbackQuery,
+    post,
+    results: dict[str, PublishResult],
+) -> None:
+    report_text, report_kb = _build_publish_results_report(post, results)
+    if callback.message:
+        chat_id = callback.message.chat.id
+        if callback.bot:
+            await callback.bot.send_message(
+                chat_id=chat_id,
+                text=report_text,
+                reply_markup=report_kb,
+                disable_web_page_preview=True,
+            )
+        else:
+            await callback.message.answer(report_text, reply_markup=report_kb, disable_web_page_preview=True)
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+
+
 @router.callback_query(F.data.startswith("admin:content:pub_now:"))
 async def content_publish_now_callback(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
@@ -800,11 +897,10 @@ async def content_publish_now_callback(callback: CallbackQuery) -> None:
             return
         publishers = get_platform_publishers(callback.bot)
         results = await dispatch_post(session, post, publishers)
+        refreshed = await social.get_post_with_variants(session, post_id)
 
-    payload = await _post_preview_payload(post_id)
-    if payload and callback.message:
-        text, kb = payload
-        await callback.message.edit_text(text, reply_markup=kb)
+    if refreshed:
+        await _send_publish_report_and_replace_old(callback, refreshed, results)
 
 
 @router.callback_query(F.data.startswith("admin:content:retry:"))
@@ -821,12 +917,11 @@ async def content_retry_callback(callback: CallbackQuery) -> None:
         if not post:
             return
         publishers = get_platform_publishers(callback.bot)
-        await dispatch_post(session, post, publishers, target_platform=platform)
+        results = await dispatch_post(session, post, publishers, target_platform=platform)
+        refreshed = await social.get_post_with_variants(session, post_id)
 
-    payload = await _post_preview_payload(post_id)
-    if payload and callback.message:
-        text, kb = payload
-        await callback.message.edit_text(text, reply_markup=kb)
+    if refreshed:
+        await _send_publish_report_and_replace_old(callback, refreshed, results)
 
 
 @router.callback_query(F.data.startswith("admin:content:edit_var:"))

@@ -338,33 +338,47 @@ class ContentAIEngine:
                     except Exception as e:
                         logger.warning(f"Could not parse matched JSON: {e}")
 
-        tg_text = str(parsed.get("telegram") or "").strip()
-        vk_text = str(parsed.get("vk") or "").strip()
-        ig_text = str(parsed.get("instagram") or "").strip()
-        th_text = str(parsed.get("threads") or "").strip()
+        tg_text = self._format_readable_post(
+            str(parsed.get("telegram") or "").strip() or fallback.variants[SocialPlatform.TELEGRAM].text,
+            topic,
+            SocialPlatform.TELEGRAM,
+        )
+        vk_text = self._format_readable_post(
+            str(parsed.get("vk") or "").strip() or fallback.variants[SocialPlatform.VK].text,
+            topic,
+            SocialPlatform.VK,
+        )
+        ig_text = self._format_readable_post(
+            str(parsed.get("instagram") or "").strip() or fallback.variants[SocialPlatform.INSTAGRAM].text,
+            topic,
+            SocialPlatform.INSTAGRAM,
+        )
+        th_text = self._format_readable_post(
+            str(parsed.get("threads") or "").strip() or fallback.variants[SocialPlatform.THREADS].text,
+            topic,
+            SocialPlatform.THREADS,
+        )
         img_prompt = str(parsed.get("image_prompt") or "").strip()
 
-        # If any platform is missing, fall back to template for that variant
-        fallback = self._generate_template_fallback(topic, "", "", target_story=target_story)
         variants = {
             SocialPlatform.TELEGRAM: GeneratedVariant(
                 platform=SocialPlatform.TELEGRAM,
-                text=tg_text or fallback.variants[SocialPlatform.TELEGRAM].text,
+                text=tg_text,
                 image_prompt=img_prompt or fallback.image_prompt,
             ),
             SocialPlatform.VK: GeneratedVariant(
                 platform=SocialPlatform.VK,
-                text=vk_text or fallback.variants[SocialPlatform.VK].text,
+                text=vk_text,
                 image_prompt=img_prompt or fallback.image_prompt,
             ),
             SocialPlatform.INSTAGRAM: GeneratedVariant(
                 platform=SocialPlatform.INSTAGRAM,
-                text=ig_text or fallback.variants[SocialPlatform.INSTAGRAM].text,
+                text=ig_text,
                 image_prompt=img_prompt or fallback.image_prompt,
             ),
             SocialPlatform.THREADS: GeneratedVariant(
                 platform=SocialPlatform.THREADS,
-                text=th_text or fallback.variants[SocialPlatform.THREADS].text,
+                text=th_text,
                 image_prompt=img_prompt or fallback.image_prompt,
             ),
         }
@@ -372,6 +386,53 @@ class ContentAIEngine:
             variants=variants,
             image_prompt=img_prompt or fallback.image_prompt,
         )
+
+    @staticmethod
+    def _format_readable_post(raw_text: str, topic: str, platform: SocialPlatform) -> str:
+        """Ensures generated posts always have a headline, blank-line separation, and readable layout."""
+        text = (raw_text or "").replace("\r\n", "\n").strip()
+        if not text:
+            return text
+
+        # Put inline bullet points on separate indented lines
+        text = re.sub(r"[ \t]+([•🔹💎📌✨])\s+", r"\n   \1 ", text)
+        text = re.sub(r"(?m)^([•\-])\s+", "   • ", text)
+
+        # Pull trailing hashtag block after a blank line
+        text = re.sub(r"[ \t]+(#[\wа-яА-ЯёЁ]+(?:\s+#[\wа-яА-ЯёЁ]+)*)$", r"\n\n\1", text)
+
+        # If text came back from LLM as one solid wall without paragraph breaks, split sentences cleanly
+        if "\n\n" not in text and len(text) > 150:
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(lines) == 1:
+                sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", lines[0]) if s.strip()]
+                if len(sents) >= 3:
+                    headline = sents[0]
+                    if platform == SocialPlatform.TELEGRAM and "<b>" not in headline:
+                        headline = f"✨ <b>{headline}</b>"
+                    elif not re.match(r"^[^\wа-яА-ЯёЁ]", headline):
+                        headline = f"✨ {headline}"
+                    chunks = [headline]
+                    rest = sents[1:]
+                    for i in range(0, len(rest), 2):
+                        chunks.append(" ".join(rest[i : i + 2]))
+                    text = "\n\n".join(chunks)
+            else:
+                text = "\n\n".join(lines)
+
+        # Collapse 3+ blank lines cleanly
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text
+
+    @staticmethod
+    def _format_bullets(raw_facts: str) -> str:
+        """Formats multi-line facts into indented visual bullets for airy layout."""
+        lines = []
+        for raw_line in (raw_facts or "").splitlines():
+            clean_ln = raw_line.strip().lstrip("•-–—🔹📌 ").strip()
+            if clean_ln:
+                lines.append(f"   🔹 {clean_ln}")
+        return "\n".join(lines)
 
     @staticmethod
     def _clean_input(text: str) -> str:
@@ -399,37 +460,44 @@ class ContentAIEngine:
         clean_facts = self._clean_input(facts)
         clean_cta = self._clean_input(cta)
         clean_main = self._clean_input(main_point)
+        formatted_bullets = self._format_bullets(clean_facts)
 
-        story_label = f" по новелле <i>«{target_story}»</i>" if target_story else ""
+        story_label = f"\n📖 <i>Новелла: «{target_story}»</i>" if target_story else ""
         story_tag = "#" + re.sub(r"[^\w]", "", target_story) if target_story else "#клубромантики"
-        facts_block = f"\n\n📌 <b>Ключевые факты:</b>\n{clean_facts}" if clean_facts else ""
+        story_upper = f"«{target_story}»" if target_story else "«Клубе Романтики»"
 
+        tg_facts = f"\n\n📌 <b>Что важно знать:</b>\n{formatted_bullets}" if formatted_bullets else ""
         tg_text = (
             f"✨ <b>{topic}</b>{story_label}\n\n"
-            f"{clean_main}{facts_block}\n\n"
+            f"{clean_main}{tg_facts}\n\n"
             f"💡 {clean_cta}\n\n"
+            f"💬 А как бы вы поступили на месте героини? Делитесь в комментариях!\n\n"
             f"#клубромантики {story_tag} #гайды #кр"
         )
 
+        vk_facts = f"\n\n📌 Главные детали из гайда:\n{formatted_bullets}" if formatted_bullets else ""
         vk_text = (
-            f"🔥 {topic} в Клубе Романтики!\n\n"
-            f"{clean_main}\n"
-            f"{clean_facts}\n\n"
-            f"👉 {clean_cta}\n\n"
-            f"#клубромантики {story_tag} #кр_гайды"
+            f"🔥 {topic.upper()}\n\n"
+            f"Разбираемся, что происходит в {story_upper} и какие решения реально влияют на финал.\n\n"
+            f"{clean_main}{vk_facts}\n\n"
+            f"👉 {clean_cta}\n"
+            f"💬 Расскажите в комментариях, по какому пути или с каким фаворитом проходите эту историю!\n\n"
+            f"#клубромантики {story_tag} #кр_гайды #визуальныеновеллы"
         )
 
+        ig_facts = f"\n\n💎 Кратко о главном:\n{formatted_bullets}" if formatted_bullets else ""
         ig_text = (
             f"💫 {topic}\n\n"
-            f"{clean_main}\n\n"
-            f"Сохраняй, чтобы не потерять на Алмазной Лихорадке! 💎\n\n"
-            f"{clean_cta}\n\n"
-            f"#клубромантики {story_tag} #romanceclub #кр"
+            f"{clean_main}{ig_facts}\n\n"
+            f"🔖 Сохраняй подборку, чтобы не потерять перед Алмазной Лихорадкой!\n\n"
+            f"👉 {clean_cta}\n\n"
+            f"#клубромантики {story_tag} #romanceclub #кргайды #кр"
         )
 
         th_text = (
-            f"{topic}: {clean_main}\n\n"
-            f"А какой выбор в этой ситуации сделали вы? Делитесь в комментариях! 👇"
+            f"🔥 {topic}\n\n"
+            f"{clean_main}\n\n"
+            f"А какой выбор в этой ситуации сделали бы вы? Делитесь в комментариях! 👇"
         )
 
         art_prompt = ArtPromptGenerator.generate_art_prompt(topic, target_story)

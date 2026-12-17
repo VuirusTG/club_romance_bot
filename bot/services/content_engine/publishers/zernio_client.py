@@ -77,7 +77,11 @@ async def load_image_bytes(
         own_session = session is None
         client = session or aiohttp.ClientSession()
         try:
-            async with client.get(ref, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            async with client.get(
+                ref,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
                 if resp.status >= 400:
                     return None
                 raw = await resp.read()
@@ -267,11 +271,21 @@ async def publish_via_zernio(
                     if isinstance(post_obj, dict) and isinstance(data, dict)
                     else None
                 )
+                post_url = None
+                if isinstance(post_obj, dict):
+                    for p_entry in post_obj.get("platforms") or []:
+                        if isinstance(p_entry, dict) and str(p_entry.get("platform", "")).lower() == platform:
+                            post_url = p_entry.get("platformPostUrl") or p_entry.get("postUrl") or p_entry.get("url")
+                            if post_url:
+                                break
+                    if not post_url:
+                        post_url = post_obj.get("platformPostUrl") or post_obj.get("postUrl") or post_obj.get("url")
                 return PublishResult(
                     success=True,
                     external_post_id=f"zernio_{ext_id or platform}",
                     is_dry_run=False,
                     raw_response=raw_text[:500],
+                    post_url=str(post_url) if post_url else None,
                 )
     except Exception as e:
         logger.error("Zernio %s publishing exception: %s", platform, e, exc_info=True)
@@ -332,10 +346,15 @@ async def publish_via_webhook(
                         raw_response=raw_text[:500],
                     )
                 ext_id = f"webhook_{platform}"
+                post_url = None
                 try:
                     data = json.loads(raw_text) if raw_text else {}
-                    if isinstance(data, dict) and (data.get("id") or data.get("post_id")):
-                        ext_id = str(data.get("id") or data.get("post_id"))
+                    if isinstance(data, dict):
+                        if data.get("id") or data.get("post_id"):
+                            ext_id = str(data.get("id") or data.get("post_id"))
+                        raw_url = data.get("post_url") or data.get("url")
+                        if raw_url:
+                            post_url = str(raw_url)
                 except ValueError:
                     pass
                 return PublishResult(
@@ -343,6 +362,7 @@ async def publish_via_webhook(
                     external_post_id=ext_id,
                     is_dry_run=False,
                     raw_response=raw_text[:500],
+                    post_url=post_url,
                 )
     except Exception as e:
         logger.error("Webhook %s publishing exception: %s", platform, e, exc_info=True)

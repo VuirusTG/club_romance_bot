@@ -57,3 +57,4 @@ class PublishResult:
     error_message: str | None = None
     is_dry_run: bool = False
     raw_response: str | None = None
+    post_url: str | None = None

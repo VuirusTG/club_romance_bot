@@ -1,9 +1,12 @@
+import io
 import json
 import logging
+import re
 from typing import Any
 
 from aiogram import Bot
 import aiohttp
+from PIL import Image
 
 from bot.config import get_settings
 from bot.database.models import SocialPostVariant
@@ -44,6 +47,25 @@ class VkPublisher(BaseSocialPublisher):
             raw_text = await resp.text()
             return json.loads(raw_text) if raw_text else {}
 
+    @staticmethod
+    def _normalize_vk_photo(file_bytes: bytes, filename: str, content_type: str) -> tuple[bytes, str, str]:
+        """Converts WebP or arbitrary image formats to standard JPEG for VK upload compatibility."""
+        try:
+            with Image.open(io.BytesIO(file_bytes)) as img:
+                fmt = (img.format or "").upper()
+                if fmt in ("JPEG", "PNG"):
+                    ext = "jpg" if fmt == "JPEG" else "png"
+                    ctype = "image/jpeg" if fmt == "JPEG" else "image/png"
+                    return file_bytes, f"wall_photo.{ext}", ctype
+                rgb = img.convert("RGB")
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=92)
+                return out.getvalue(), "wall_photo.jpg", "image/jpeg"
+        except Exception:
+            # Keep raw bytes if non-Pillow test mock bytes are used
+            safe_ext = "png" if "png" in content_type.lower() else "jpg"
+            return file_bytes, f"wall_photo.{safe_ext}", content_type or "image/jpeg"
+
     async def _upload_wall_photo(
         self,
         session: aiohttp.ClientSession,
@@ -56,13 +78,21 @@ class VkPublisher(BaseSocialPublisher):
             logger.warning("VK publisher could not load image bytes from ref=%r; skipping attachment.", image_ref)
             return None
 
-        file_bytes, filename, content_type = loaded
+        raw_bytes, filename, content_type = loaded
+        file_bytes, filename, content_type = self._normalize_vk_photo(raw_bytes, filename, content_type)
 
         # Step 1: get upload server URL
         server_res = await self._vk_call(session, "photos.getWallUploadServer", {"group_id": group_id})
         if "error" in server_res:
             err = server_res["error"]
-            raise RuntimeError(f"VK photos.getWallUploadServer error {err.get('error_code')}: {err.get('error_msg')}")
+            err_code = err.get("error_code")
+            err_msg = err.get("error_msg")
+            if err_code in (5, 15, 27):
+                raise RuntimeError(
+                    f"Нет прав photos у VK_ACCESS_TOKEN (VK {err_code}: {err_msg}). "
+                    "Перевыпустите токен пользователя с правами wall,photos,offline."
+                )
+            raise RuntimeError(f"VK photos.getWallUploadServer error {err_code}: {err_msg}")
         upload_url = server_res.get("response", {}).get("upload_url")
         if not upload_url:
             raise RuntimeError("VK photos.getWallUploadServer returned empty upload_url")
@@ -113,7 +143,14 @@ class VkPublisher(BaseSocialPublisher):
             )
 
         try:
-            group_id = int(str(self.settings.vk_group_id).lstrip("-"))
+            raw_gid = str(self.settings.vk_group_id or "").strip()
+            gid_match = re.search(r"(\d+)$", raw_gid)
+            if not gid_match:
+                return PublishResult(
+                    success=False,
+                    error_message=f"Неверный формат VK_GROUP_ID: {raw_gid}",
+                )
+            group_id = int(gid_match.group(1))
             owner_id = -group_id
 
             params: dict[str, Any] = {
@@ -138,11 +175,13 @@ class VkPublisher(BaseSocialPublisher):
                         raw_response=str(data),
                     )
                 post_id = data.get("response", {}).get("post_id")
+                post_url = f"https://vk.com/wall{owner_id}_{post_id}" if post_id else None
                 return PublishResult(
                     success=True,
                     external_post_id=f"{owner_id}_{post_id}",
                     is_dry_run=False,
                     raw_response=str(data),
+                    post_url=post_url,
                 )
         except Exception as e:
             logger.error(f"VK publishing exception: {e}", exc_info=True)

@@ -88,9 +88,11 @@ def test_content_home_has_new_autopilot_buttons():
     async def _test():
         text, kb = await _content_home_payload()
         callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-        assert "admin:content:auto_ideas" in callbacks
+        assert "admin:content:auto_ideas" not in callbacks
         assert "admin:content:db_stories:1" in callbacks
         assert "admin:content:smart_create" in callbacks
+        assert "admin:content:trends" in callbacks
+        assert "admin:content:gen_image" in callbacks
     asyncio.run(_test())
 
 

@@ -626,6 +626,7 @@ def test_vk_publisher_uploads_photo_from_url_and_local_file(tmp_path, monkeypatc
         res_url = await pub.publish(var_url, dry_run=False)
         assert res_url.success is True
         assert res_url.external_post_id == "-123456_555"
+        assert res_url.post_url == "https://vk.com/wall-123456_555"
 
         wall_call = next(r for r in requests_log if r[1].endswith("wall.post"))
         assert wall_call[2]["attachments"] == "photo-123456_9876"
@@ -655,4 +656,84 @@ def test_vk_publisher_uploads_photo_from_url_and_local_file(tmp_path, monkeypatc
         assert "attachments" not in wall_txt[2]
 
     asyncio.run(_run())
+
+
+def test_publish_results_report_with_links_and_delete_old_message():
+    from bot.handlers.admin_content import (
+        _build_publish_results_report,
+        _send_publish_report_and_replace_old,
+    )
+
+    post = SocialPost(id=77, topic="Секреты финала в «Кали»", source_text="src", created_by=1)
+    post.variants = [
+        SocialPostVariant(id=1, post_id=77, platform="telegram", text="tg", status=VariantStatus.PUBLISHED.value, external_post_id="901"),
+        SocialPostVariant(id=2, post_id=77, platform="vk", text="vk", status=VariantStatus.APPROVED.value, error_message="Нет прав photos", retry_count=1),
+        SocialPostVariant(id=3, post_id=77, platform="instagram", text="ig", status=VariantStatus.PUBLISHED.value, external_post_id="zernio_ig_1"),
+    ]
+    results = {
+        "telegram": PublishResult(success=True, external_post_id="901", post_url="https://t.me/rc_news/901"),
+        "vk": PublishResult(success=False, error_message="Нет прав photos у VK_ACCESS_TOKEN"),
+        "instagram": PublishResult(success=True, external_post_id="zernio_ig_1", post_url="https://www.instagram.com/p/ABC123/"),
+    }
+
+    report_text, report_kb = _build_publish_results_report(post, results)
+    assert "https://t.me/rc_news/901" in report_text
+    assert "https://www.instagram.com/p/ABC123/" in report_text
+    assert "Нет прав photos" in report_text
+    cbs = [b.callback_data for row in report_kb.inline_keyboard for b in row]
+    assert "admin:content:retry:77:vk" in cbs
+    assert "admin:content:post:77" in cbs
+
+    async def _run():
+        cb = MagicMock()
+        cb.message = MagicMock()
+        cb.message.chat = MagicMock(id=555)
+        cb.message.delete = AsyncMock()
+        cb.bot = MagicMock()
+        cb.bot.send_message = AsyncMock()
+
+        await _send_publish_report_and_replace_old(cb, post, results)
+        cb.bot.send_message.assert_awaited_once()
+        cb.message.delete.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_post_copy_formatting_avoids_flat_wall_of_text():
+    engine = ContentAIEngine(api_key=None)
+    res = engine._generate_template_fallback(
+        topic="Экономия алмазов",
+        main_point="Разбираем самые дорогие сцены обновления.",
+        facts="Пункт один.\nПункт два.\nПункт три.",
+        cta="Полный гайд в боте!",
+        target_story="Секрет Небес 2",
+    )
+    for plat in (SocialPlatform.TELEGRAM, SocialPlatform.VK, SocialPlatform.INSTAGRAM, SocialPlatform.THREADS):
+        txt = res.variants[plat].text
+        assert "\n\n" in txt
+        if plat in (SocialPlatform.TELEGRAM, SocialPlatform.VK, SocialPlatform.INSTAGRAM):
+            assert "   🔹 " in txt
+
+    # Flat single-line LLM output gets structured cleanly too
+    flat = (
+        "Секреты новой серии уже здесь! Первое важное наблюдение по сюжету. "
+        "Вторая ключевая развилка с фаворитом. Третий совет на финал! #клубромантики #кр"
+    )
+    structured = engine._format_readable_post(flat, "Секреты новой серии", SocialPlatform.VK)
+    assert "\n\n" in structured
+    assert "\n\n#клубромантики #кр" in structured
+
+
+def test_vk_normalize_webp_to_jpeg():
+    import io
+    from PIL import Image
+    from bot.services.content_engine.publishers.vk import VkPublisher
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(120, 40, 80)).save(buf, format="WEBP")
+    norm_bytes, fname, ctype = VkPublisher._normalize_vk_photo(buf.getvalue(), "art.webp", "image/webp")
+    assert ctype == "image/jpeg"
+    assert fname.endswith(".jpg")
+    with Image.open(io.BytesIO(norm_bytes)) as converted:
+        assert converted.format == "JPEG"
 
