@@ -84,8 +84,13 @@ async def list_posts_by_status(
     count_stmt = select(func.count(SocialPost.id))
 
     if status:
-        base_stmt = base_stmt.where(SocialPost.status == status)
-        count_stmt = count_stmt.where(SocialPost.status == status)
+        if status == PostStatus.PUBLISHED.value:
+            pub_statuses = [PostStatus.PUBLISHED.value, PostStatus.PARTIALLY_PUBLISHED.value]
+            base_stmt = base_stmt.where(SocialPost.status.in_(pub_statuses))
+            count_stmt = count_stmt.where(SocialPost.status.in_(pub_statuses))
+        else:
+            base_stmt = base_stmt.where(SocialPost.status == status)
+            count_stmt = count_stmt.where(SocialPost.status == status)
 
     total = await session.scalar(count_stmt) or 0
     stmt = (
@@ -109,7 +114,7 @@ async def update_post_status(
         post.status = status
         if scheduled_at is not None:
             post.scheduled_at = scheduled_at
-        if status == PostStatus.PUBLISHED.value and not post.published_at:
+        if status in (PostStatus.PUBLISHED.value, PostStatus.PARTIALLY_PUBLISHED.value) and not post.published_at:
             post.published_at = datetime.now(timezone.utc)
         await session.commit()
 

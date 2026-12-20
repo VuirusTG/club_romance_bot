@@ -737,3 +737,91 @@ def test_vk_normalize_webp_to_jpeg():
     with Image.open(io.BytesIO(norm_bytes)) as converted:
         assert converted.format == "JPEG"
 
+
+def test_partially_published_posts_appear_in_published_list():
+    async def _run():
+        async with AsyncSessionFactory() as session:
+            before_overview = await social.get_social_overview(session)
+            p_partial = await social.create_social_post(
+                session=session,
+                topic="Частично опубликованный пост",
+                source_text="src",
+                created_by=123,
+                status=PostStatus.PARTIALLY_PUBLISHED.value,
+            )
+            p_full = await social.create_social_post(
+                session=session,
+                topic="Полностью опубликованный пост",
+                source_text="src",
+                created_by=123,
+                status=PostStatus.PUBLISHED.value,
+            )
+
+            overview = await social.get_social_overview(session)
+            listed, total = await social.list_posts_by_status(
+                session,
+                status=PostStatus.PUBLISHED.value,
+                page=1,
+                page_size=20,
+            )
+            assert total == before_overview["published"] + 2
+            assert total == overview["published"]
+            listed_ids = {p.id for p in listed}
+            assert p_partial.id in listed_ids
+            assert p_full.id in listed_ids
+
+            await social.delete_social_post(session, p_partial.id)
+            await social.delete_social_post(session, p_full.id)
+
+    asyncio.run(_run())
+
+
+def test_vk_error_27_explains_community_vs_user_token(monkeypatch):
+    import json
+    from bot.services.content_engine.publishers import vk as vk_mod
+
+    class FakeResp:
+        status = 200
+
+        async def text(self, **kwargs):
+            return json.dumps({
+                "error": {
+                    "error_code": 27,
+                    "error_msg": "Group authorization failed: method is unavailable with group auth.",
+                }
+            })
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def post(self, url, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(vk_mod.aiohttp, "ClientSession", FakeSession)
+    mock_settings = MagicMock(
+        vk_access_token="vk1.a.community_tok",
+        vk_group_id="-241828932",
+        social_publish_dry_run=False,
+    )
+    monkeypatch.setattr("bot.services.content_engine.publishers.vk.get_settings", lambda: mock_settings)
+
+    async def _run():
+        pub = VkPublisher()
+        var = SocialPostVariant(id=50, post_id=1, platform="vk", text="Тест", image_url=None)
+        res = await pub.publish(var, dry_run=False)
+        assert res.success is False
+        assert "ключ СООБЩЕСТВА" in (res.error_message or "")
+        assert "USER-токен" in (res.error_message or "")
+
+    asyncio.run(_run())
+

@@ -308,7 +308,12 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
         _btn("🖼 Свой URL / Фото", f"admin:content:set_img:{post.id}"),
     ])
 
-    if post.status in [PostStatus.DRAFT.value, PostStatus.SCHEDULED.value, PostStatus.FAILED.value]:
+    if post.status in [
+        PostStatus.DRAFT.value,
+        PostStatus.SCHEDULED.value,
+        PostStatus.FAILED.value,
+        PostStatus.PARTIALLY_PUBLISHED.value,
+    ]:
         rows.append([
             _btn("📅 Запланировать", f"admin:content:sched_prompt:{post.id}"),
             _btn("🚀 Опубликовать сейчас", f"admin:content:pub_now:{post.id}"),
@@ -431,7 +436,8 @@ async def content_list_callback(callback: CallbackQuery) -> None:
     rows: list[list[InlineKeyboardButton]] = []
     for p in posts:
         sched = f" ({p.scheduled_at.strftime('%d.%m %H:%M')})" if p.scheduled_at else ""
-        rows.append([_btn(f"#{p.id} {p.topic[:28]}{sched}", f"admin:content:post:{p.id}")])
+        prefix = "⚠️ " if p.status == PostStatus.PARTIALLY_PUBLISHED.value else ""
+        rows.append([_btn(f"{prefix}#{p.id} {p.topic[:28]}{sched}", f"admin:content:post:{p.id}")])
 
     nav_row = [
         _btn("⬅️", f"admin:content:list:{status}:{max(1, page - 1)}"),

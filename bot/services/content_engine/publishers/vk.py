@@ -87,10 +87,13 @@ class VkPublisher(BaseSocialPublisher):
             err = server_res["error"]
             err_code = err.get("error_code")
             err_msg = err.get("error_msg")
-            if err_code in (5, 15, 27):
+            if err_code == 27:
                 raise RuntimeError(
-                    f"Нет прав photos у VK_ACCESS_TOKEN (VK {err_code}: {err_msg}). "
-                    "Перевыпустите токен пользователя с правами wall,photos,offline."
+                    "VK 27: указан ключ СООБЩЕСТВА! Нужен USER-токен админа группы с правами wall,photos,offline."
+                )
+            if err_code in (5, 15):
+                raise RuntimeError(
+                    f"Нет прав photos у VK_ACCESS_TOKEN (VK {err_code}: {err_msg}). Нужны права wall,photos,offline."
                 )
             raise RuntimeError(f"VK photos.getWallUploadServer error {err_code}: {err_msg}")
         upload_url = server_res.get("response", {}).get("upload_url")
@@ -169,9 +172,13 @@ class VkPublisher(BaseSocialPublisher):
                 if "error" in data:
                     err_msg = data["error"].get("error_msg", "Unknown VK error")
                     err_code = data["error"].get("error_code")
+                    if err_code == 27:
+                        human_err = "VK 27: указан ключ СООБЩЕСТВА! Для wall.post нужен USER-токен с правами wall,photos,offline."
+                    else:
+                        human_err = f"VK API error {err_code}: {err_msg}"
                     return PublishResult(
                         success=False,
-                        error_message=f"VK API error {err_code}: {err_msg}",
+                        error_message=human_err,
                         raw_response=str(data),
                     )
                 post_id = data.get("response", {}).get("post_id")
