@@ -303,6 +303,7 @@ async def publish_via_webhook(
     *,
     webhook_secret: str | None = None,
     bot: Bot | None = None,
+    extra_fields: dict[str, Any] | None = None,
 ) -> PublishResult:
     """Dispatches a social post to a user-configured free Webhook (Make.com, Activepieces, Pipedream, n8n)."""
     clean_text = _strip_html(text)
@@ -314,11 +315,40 @@ async def publish_via_webhook(
 
     if image_ref and not payload["image_url"]:
         loaded = await _load_media_bytes(image_ref, bot=bot)
-        if loaded and len(loaded[0]) <= 4 * 1024 * 1024:
+        if loaded:
             file_bytes, filename, content_type = loaded
-            payload["image_filename"] = filename
-            payload["image_mime_type"] = content_type
-            payload["image_base64"] = base64.b64encode(file_bytes).decode("ascii")
+            # Upload local/Telegram photo to CDN so Make.com HTTP Get-a-file always receives a public HTTPS URL
+            from bot.services.content_engine.image_providers import upload_image_to_cdn
+
+            abs_local = os.path.abspath(image_ref.strip())
+            if os.path.isfile(abs_local):
+                cdn_url = await upload_image_to_cdn(abs_local)
+                if cdn_url:
+                    payload["image_url"] = cdn_url
+            elif len(file_bytes) <= 4 * 1024 * 1024:
+                import tempfile
+
+                ext = os.path.splitext(filename)[1] or ".jpg"
+                with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+                    tmp.write(file_bytes)
+                    tmp_path = tmp.name
+                try:
+                    cdn_url = await upload_image_to_cdn(tmp_path)
+                    if cdn_url:
+                        payload["image_url"] = cdn_url
+                finally:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+            if len(file_bytes) <= 4 * 1024 * 1024:
+                payload["image_filename"] = filename
+                payload["image_mime_type"] = content_type
+                payload["image_base64"] = base64.b64encode(file_bytes).decode("ascii")
+
+    if extra_fields:
+        payload.update(extra_fields)
 
     if platform == "instagram" and not payload.get("image_url") and not payload.get("image_base64"):
         return PublishResult(

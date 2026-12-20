@@ -608,6 +608,7 @@ def test_vk_publisher_uploads_photo_from_url_and_local_file(tmp_path, monkeypatc
     mock_settings = MagicMock(
         vk_access_token="vk_tok",
         vk_group_id="-123456",
+        vk_webhook_url=None,
         social_publish_dry_run=False,
     )
     monkeypatch.setattr("bot.services.content_engine.publishers.vk.get_settings", lambda: mock_settings)
@@ -811,6 +812,7 @@ def test_vk_error_27_explains_community_vs_user_token(monkeypatch):
     mock_settings = MagicMock(
         vk_access_token="vk1.a.community_tok",
         vk_group_id="-241828932",
+        vk_webhook_url=None,
         social_publish_dry_run=False,
     )
     monkeypatch.setattr("bot.services.content_engine.publishers.vk.get_settings", lambda: mock_settings)
@@ -822,6 +824,91 @@ def test_vk_error_27_explains_community_vs_user_token(monkeypatch):
         assert res.success is False
         assert "ключ СООБЩЕСТВА" in (res.error_message or "")
         assert "USER-токен" in (res.error_message or "")
+
+    asyncio.run(_run())
+
+
+def test_vk_make_com_webhook_publisher(tmp_path, monkeypatch):
+    import json
+    from bot.services.content_engine import image_providers
+    from bot.services.content_engine.publishers import zernio_client
+
+    local_img = tmp_path / "make_vk.jpg"
+    local_img.write_bytes(b"\xff\xd8\xff\xe0fake_jpg_for_make")
+
+    posted_calls: list[tuple[str, dict, dict]] = []
+    resp_mode = {"body": "Accepted"}
+
+    class FakeResp:
+        status = 200
+
+        async def text(self, **kwargs):
+            return resp_mode["body"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def post(self, url, json=None, headers=None, **kwargs):
+            posted_calls.append((url, json or {}, headers or {}))
+            return FakeResp()
+
+    monkeypatch.setattr(zernio_client.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(image_providers, "upload_image_to_cdn", AsyncMock(return_value="https://iili.io/make_vk.jpg"))
+
+    mock_settings = MagicMock(
+        vk_access_token="vk1.a.old_community_tok",
+        vk_group_id="-241828932",
+        vk_webhook_url="https://hook.eu2.make.com/vk12345",
+        social_webhook_secret="vk_sec",
+        social_publish_dry_run=False,
+    )
+    monkeypatch.setattr("bot.services.content_engine.publishers.vk.get_settings", lambda: mock_settings)
+
+    async def _run():
+        pub = VkPublisher()
+        assert pub.is_configured() is True
+        assert pub.connection_label() == "🟢 подключён (Make/Webhook)"
+
+        # 1. Local image -> auto-uploaded to CDN HTTPS URL, Make default 'Accepted' response succeeds
+        var1 = SocialPostVariant(
+            id=60,
+            post_id=1,
+            platform="vk",
+            text="<b>Пост для VK через Make.com</b>",
+            image_url=str(local_img),
+        )
+        res1 = await pub.publish(var1, dry_run=False)
+        assert res1.success is True
+        assert res1.external_post_id == "webhook_vk"
+        url, payload, headers = posted_calls[0]
+        assert url == "https://hook.eu2.make.com/vk12345"
+        assert headers["X-Webhook-Secret"] == "vk_sec"
+        assert payload["platform"] == "vk"
+        assert payload["text"] == "Пост для VK через Make.com"
+        assert payload["image_url"] == "https://iili.io/make_vk.jpg"
+        assert payload["group_id"] == 241828932
+        assert payload["owner_id"] == -241828932
+        assert payload["has_image"] is True
+
+        # 2. Optional JSON response with post_url & post_id is parsed cleanly
+        posted_calls.clear()
+        resp_mode["body"] = json.dumps({"post_id": 888, "post_url": "https://vk.com/wall-241828932_888"})
+        var2 = SocialPostVariant(id=61, post_id=1, platform="vk", text="Текстовый пост", image_url=None)
+        res2 = await pub.publish(var2, dry_run=False)
+        assert res2.success is True
+        assert res2.external_post_id == "888"
+        assert res2.post_url == "https://vk.com/wall-241828932_888"
+        assert posted_calls[0][1]["has_image"] is False
 
     asyncio.run(_run())
 

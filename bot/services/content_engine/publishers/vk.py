@@ -11,7 +11,7 @@ from PIL import Image
 from bot.config import get_settings
 from bot.database.models import SocialPostVariant
 from bot.services.content_engine.publishers.base import BaseSocialPublisher
-from bot.services.content_engine.publishers.zernio_client import load_image_bytes
+from bot.services.content_engine.publishers.zernio_client import load_image_bytes, publish_via_webhook
 from bot.services.content_engine.types import PublishResult, SocialPlatform
 
 logger = logging.getLogger(__name__)
@@ -28,8 +28,26 @@ class VkPublisher(BaseSocialPublisher):
     def platform_name(self) -> str:
         return SocialPlatform.VK.value
 
-    def is_configured(self) -> bool:
+    def _has_webhook(self) -> bool:
+        return bool((self.settings.vk_webhook_url or "").strip())
+
+    def _has_direct_vk(self) -> bool:
         return bool(self.settings.vk_access_token and self.settings.vk_group_id)
+
+    def is_configured(self) -> bool:
+        return self._has_webhook() or self._has_direct_vk()
+
+    def connection_label(self) -> str:
+        if self._has_webhook():
+            return "🟢 подключён (Make/Webhook)"
+        if self._has_direct_vk():
+            return "🟢 подключён (VK API)"
+        return "🔴 не подключён"
+
+    @staticmethod
+    def _parse_group_id(raw_gid: str | None) -> int | None:
+        gid_match = re.search(r"(\d+)$", str(raw_gid or "").strip())
+        return int(gid_match.group(1)) if gid_match else None
 
     async def _vk_call(
         self,
@@ -142,18 +160,33 @@ class VkPublisher(BaseSocialPublisher):
         if not self.is_configured():
             return PublishResult(
                 success=False,
-                error_message="⚠️ VK не подключён (отсутствуют VK_ACCESS_TOKEN или VK_GROUP_ID)",
+                error_message="⚠️ VK не подключён (укажите VK_WEBHOOK_URL для Make.com или USER-токен VK_ACCESS_TOKEN + VK_GROUP_ID)",
+            )
+
+        if self._has_webhook():
+            parsed_gid = self._parse_group_id(self.settings.vk_group_id)
+            extra = {
+                "group_id": parsed_gid,
+                "owner_id": -parsed_gid if parsed_gid else None,
+                "has_image": bool(variant.image_url and variant.image_url.strip()),
+            }
+            return await publish_via_webhook(
+                self.settings.vk_webhook_url or "",
+                SocialPlatform.VK.value,
+                variant.text,
+                variant.image_url,
+                webhook_secret=self.settings.social_webhook_secret,
+                bot=self.bot,
+                extra_fields=extra,
             )
 
         try:
-            raw_gid = str(self.settings.vk_group_id or "").strip()
-            gid_match = re.search(r"(\d+)$", raw_gid)
-            if not gid_match:
+            group_id = self._parse_group_id(self.settings.vk_group_id)
+            if not group_id:
                 return PublishResult(
                     success=False,
-                    error_message=f"Неверный формат VK_GROUP_ID: {raw_gid}",
+                    error_message=f"Неверный формат VK_GROUP_ID: {self.settings.vk_group_id}",
                 )
-            group_id = int(gid_match.group(1))
             owner_id = -group_id
 
             params: dict[str, Any] = {

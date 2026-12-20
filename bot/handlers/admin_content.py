@@ -142,7 +142,7 @@ def _social_settings_keyboard() -> tuple[str, InlineKeyboardMarkup]:
     curr_settings = get_settings()
 
     tg_icon = "🟢 подключён" if tg_pub.is_configured() else "🔴 не подключён"
-    vk_icon = "🟢 подключён" if vk_pub.is_configured() else "🔴 не подключён"
+    vk_icon = vk_pub.connection_label()
     ig_icon = ig_pub.connection_label()
     th_icon = th_pub.connection_label()
 

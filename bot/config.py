@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     telegram_channel_id: str | None = None
     vk_group_id: str | None = None
     vk_access_token: str | None = None
+    vk_webhook_url: str | None = None
     meta_access_token: str | None = None
     instagram_business_account_id: str | None = None
     threads_user_id: str | None = None
