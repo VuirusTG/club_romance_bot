@@ -539,30 +539,58 @@ async def content_trends_callback(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
         await _deny(callback)
         return
-    await callback.answer("Анализирую сигналы трендов и обновлений...")
-    await _safe_edit_text(callback.message, "📡 Собираю сигналы из Telegram, VK и базы игры...")
+    await callback.answer("Сканирую внешние сообщества и соцсети...")
+    await _safe_edit_text(
+        callback.message,
+        "📡 Сканирую внешние Telegram-каналы, VK, Google News, Fandom и App Store...",
+    )
 
     try:
         async with AsyncSessionFactory() as session:
-            candidates = await ContentStrategist.analyze_and_rank_topics(session, limit=5)
+            candidates = await ContentStrategist.analyze_and_rank_topics(session, limit=6)
 
         for c in candidates:
             _cached_signals[c.topic_id] = c
 
+        type_icons = {
+            "news": "📰",
+            "diamonds": "💎",
+            "spoilers": "🔮",
+            "theories": "🧠",
+            "romance": "💘",
+            "fandom": "📚",
+            "interactive": "💬",
+        }
+        goal_labels = {
+            "reach": "Охват",
+            "saves": "Сохранения",
+            "comments": "Комментарии",
+            "engagement": "Вовлечённость",
+            "subscriptions": "Подписки",
+        }
+
         rows = []
-        for c in candidates:
-            verified_mark = "✅" if c.is_verified else "💬"
-            rows.append([_btn(f"{verified_mark} {c.title[:42]}...", f"admin:content:pick_signal:{c.topic_id}")])
+        digest_lines = [
+            "🔥 <b>AI Content Strategist — Внешние тренды</b>\n",
+            "<i>Источники: внешние Telegram-каналы, VK, Google News, Fandom и App Store (без вашей БД гайдов).</i>\n",
+        ]
+        for idx, c in enumerate(candidates, start=1):
+            icon = "✅" if c.is_verified else type_icons.get(c.content_type, "🔥")
+            btn_title = c.title if len(c.title) <= 38 else c.title[:37].rstrip() + "…"
+            rows.append([_btn(f"{idx}. {icon} {btn_title}", f"admin:content:pick_signal:{c.topic_id}")])
 
-        rows.append([_btn("🔄 Обновить сигналы", "admin:content:trends"), _btn("🔙 К контенту", "admin:content:home")])
+            src_str = html.escape(", ".join(c.sources[:2]) or "внешняя лента")
+            goal_ru = goal_labels.get(c.strategic_goal, c.strategic_goal.upper())
+            eng = f" | {html.escape(c.engagement_label)}" if c.engagement_label else ""
+            digest_lines.append(
+                f"{idx}. {icon} <b>{html.escape(c.title)}</b>\n"
+                f"   📡 <i>{src_str}</i>{eng} | 🎯 {goal_ru} ({c.freshness_score:.2f})\n"
+                f"   💡 {html.escape(c.main_point[:140])}"
+            )
 
-        text = (
-            "🔥 <b>AI Content Strategist — Тренды и Сигналы</b>\n\n"
-            "Собраны актуальные сигналы из официальных новостей, статистики базы и фанатских обсуждений.\n"
-            "<i>(✅ — подтверждённые разработчиками факты, 💬 — трендовые темы обсуждений)</i>\n\n"
-            "Выберите тему для генерации поста:"
-        )
-        await _safe_edit_text(callback.message, text, reply_markup=_menu(rows))
+        rows.append([_btn("🔄 Обновить тренды", "admin:content:trends"), _btn("🔙 К контенту", "admin:content:home")])
+        digest_lines.append("\n👇 Выберите тему для генерации постов и арта:")
+        await _safe_edit_text(callback.message, "\n".join(digest_lines), reply_markup=_menu(rows))
     except Exception as e:
         logger.exception("Failed to analyze trend signals: %s", e)
         await _safe_edit_text(
@@ -612,8 +640,8 @@ async def content_pick_signal_callback(callback: CallbackQuery) -> None:
                 title=candidate.title,
                 topic=candidate.title,
                 main_point=candidate.main_point,
-                facts="",
-                cta="Переходите в бота для полного разбора!",
+                facts=candidate.facts or candidate.main_point,
+                cta=candidate.suggested_cta or "Делитесь мнением в комментариях!",
                 target_story=candidate.target_story,
             )
             post_id = await _create_post_from_idea(session, callback.from_user.id, idea)

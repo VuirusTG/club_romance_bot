@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     vk_access_token: str | None = None
     vk_webhook_url: str | None = None
     vk_attach_photo: bool = False
+    vk_service_token: str | None = None
+    trend_telegram_channels: str = "official_romanceclub,rc_official,tgpkr,sueta_rc,lediclubromance"
+    trend_vk_domains: str = "romanceclubofficial,podslushanoklubromantiki"
     meta_access_token: str | None = None
     instagram_business_account_id: str | None = None
     threads_user_id: str | None = None
