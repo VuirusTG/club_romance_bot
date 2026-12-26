@@ -609,6 +609,7 @@ def test_vk_publisher_uploads_photo_from_url_and_local_file(tmp_path, monkeypatc
         vk_access_token="vk_tok",
         vk_group_id="-123456",
         vk_webhook_url=None,
+        vk_attach_photo=True,
         social_publish_dry_run=False,
     )
     monkeypatch.setattr("bot.services.content_engine.publishers.vk.get_settings", lambda: mock_settings)
@@ -911,4 +912,70 @@ def test_vk_make_com_webhook_publisher(tmp_path, monkeypatch):
         assert posted_calls[0][1]["has_image"] is False
 
     asyncio.run(_run())
+
+
+def test_vk_text_only_mode_skips_photo_upload_and_strips_html(monkeypatch):
+    import json
+    from bot.config import Settings
+    from bot.services.content_engine.publishers import vk as vk_mod
+
+    assert Settings(_env_file=None).vk_attach_photo is False
+
+    calls: list[tuple[str, dict]] = []
+
+    class FakeResp:
+        status = 200
+
+        async def text(self, **kwargs):
+            return json.dumps({"response": {"post_id": 707}})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def post(self, url, data=None, **kwargs):
+            calls.append((url, dict(data or {})))
+            return FakeResp()
+
+    monkeypatch.setattr(vk_mod.aiohttp, "ClientSession", FakeSession)
+    mock_settings = MagicMock(
+        vk_access_token="vk1.a.community_tok",
+        vk_group_id="241828932",
+        vk_webhook_url=None,
+        vk_attach_photo=False,
+        social_publish_dry_run=False,
+    )
+    monkeypatch.setattr("bot.services.content_engine.publishers.vk.get_settings", lambda: mock_settings)
+
+    async def _run():
+        pub = VkPublisher()
+        assert pub.connection_label() == "🟢 подключён (VK API, только текст)"
+
+        var = SocialPostVariant(
+            id=70,
+            post_id=1,
+            platform="vk",
+            text="<b>Секрет Небес</b>\n\nЧисто текстовый пост",
+            image_url="https://iili.io/ignored_when_text_only.jpg",
+        )
+        res = await pub.publish(var, dry_run=False)
+        assert res.success is True
+        assert res.external_post_id == "-241828932_707"
+        assert res.post_url == "https://vk.com/wall-241828932_707"
+        assert len(calls) == 1
+        assert calls[0][0].endswith("/method/wall.post")
+        assert "attachments" not in calls[0][1]
+        assert calls[0][1]["message"] == "Секрет Небес\n\nЧисто текстовый пост"
+
+    asyncio.run(_run())
+
 

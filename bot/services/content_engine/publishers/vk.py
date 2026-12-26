@@ -11,7 +11,7 @@ from PIL import Image
 from bot.config import get_settings
 from bot.database.models import SocialPostVariant
 from bot.services.content_engine.publishers.base import BaseSocialPublisher
-from bot.services.content_engine.publishers.zernio_client import load_image_bytes, publish_via_webhook
+from bot.services.content_engine.publishers.zernio_client import _strip_html, load_image_bytes, publish_via_webhook
 from bot.services.content_engine.types import PublishResult, SocialPlatform
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,9 @@ class VkPublisher(BaseSocialPublisher):
     def _has_direct_vk(self) -> bool:
         return bool(self.settings.vk_access_token and self.settings.vk_group_id)
 
+    def _should_attach_photo(self) -> bool:
+        return bool(getattr(self.settings, "vk_attach_photo", False))
+
     def is_configured(self) -> bool:
         return self._has_webhook() or self._has_direct_vk()
 
@@ -41,7 +44,7 @@ class VkPublisher(BaseSocialPublisher):
         if self._has_webhook():
             return "🟢 подключён (Make/Webhook)"
         if self._has_direct_vk():
-            return "🟢 подключён (VK API)"
+            return "🟢 подключён (VK API)" if self._should_attach_photo() else "🟢 подключён (VK API, только текст)"
         return "🔴 не подключён"
 
     @staticmethod
@@ -192,11 +195,11 @@ class VkPublisher(BaseSocialPublisher):
             params: dict[str, Any] = {
                 "owner_id": owner_id,
                 "from_group": 1,
-                "message": variant.text,
+                "message": _strip_html(variant.text or ""),
             }
 
             async with aiohttp.ClientSession() as session:
-                if variant.image_url:
+                if self._should_attach_photo() and variant.image_url:
                     attachment = await self._upload_wall_photo(session, group_id, variant.image_url)
                     if attachment:
                         params["attachments"] = attachment

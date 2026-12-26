@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     vk_group_id: str | None = None
     vk_access_token: str | None = None
     vk_webhook_url: str | None = None
+    vk_attach_photo: bool = False
     meta_access_token: str | None = None
     instagram_business_account_id: str | None = None
     threads_user_id: str | None = None
