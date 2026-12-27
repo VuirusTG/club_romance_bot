@@ -54,6 +54,13 @@ class Settings(BaseSettings):
     image_text_mode: str = "OVERLAY_TEXT_MODE"  # "OVERLAY_TEXT_MODE" or "AI_TEXT_MODE"
     image_watermark: str | None = None
 
+    # Video Generation (TikTok / Reels / Shorts 9:16)
+    video_generation_enabled: bool = True
+    video_voice: str = "ru-RU-SvetlanaNeural"
+    video_width: int = 720
+    video_height: int = 1280
+    video_fps: int = 24
+
     # Cloudflare Workers AI
     cloudflare_api_token: str | None = None
     cloudflare_account_id: str | None = None

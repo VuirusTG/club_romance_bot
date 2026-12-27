@@ -240,7 +240,12 @@ class GeminiImageProvider(ImageGenerationProvider):
 
         # Normalize aspect ratio supported by Imagen 3 (1:1, 3:4, 4:3, 9:16, 16:9)
         # Note: for 4:5 social posts, 3:4 or 1:1 is closest native ratio for Imagen
-        ar = "3:4" if aspect_ratio in ["4:5", "3:4"] else ("16:9" if aspect_ratio == "16:9" else "1:1")
+        if aspect_ratio in ["4:5", "3:4"]:
+            ar = "3:4"
+        elif aspect_ratio in ["9:16", "16:9"]:
+            ar = aspect_ratio
+        else:
+            ar = "1:1"
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:predict"
         headers = {
@@ -744,7 +749,14 @@ class PollinationsImageProvider(ImageGenerationProvider):
                 error_message="Pollinations provider is disabled.",
             )
 
-        width, height = (768, 960) if aspect_ratio in ("4:5", "3:4") else ((1024, 576) if aspect_ratio == "16:9" else (768, 768))
+        if aspect_ratio in ("4:5", "3:4"):
+            width, height = (768, 960)
+        elif aspect_ratio == "9:16":
+            width, height = (768, 1344)
+        elif aspect_ratio == "16:9":
+            width, height = (1024, 576)
+        else:
+            width, height = (768, 768)
         clean_prompt = " ".join(prompt.split("--ar")[0].split())[:420].strip()
         encoded_prompt = urllib.parse.quote(clean_prompt, safe="")
         seed = random.randint(1000, 9999999)

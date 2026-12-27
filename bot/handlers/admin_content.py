@@ -30,6 +30,7 @@ from bot.services.content_engine.scheduler import dispatch_post, get_platform_pu
 from bot.services.content_engine.text_overlay import overlay_post_typography
 from bot.services.content_engine.topic_generator import AutoContentSuggester, TopicIdea
 from bot.services.content_engine.types import PostStatus, PublishResult, SocialPlatform, VariantStatus
+from bot.services.content_engine.video_generator import VideoContentGenerator, cleanup_video_result
 from bot.states.states import state_storage
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -306,6 +307,9 @@ async def _post_preview_payload(post_id: int) -> tuple[str, InlineKeyboardMarkup
     rows.append([
         _btn("🔄 Полный AI Реген", f"admin:content:regen:{post.id}"),
         _btn("🖼 Свой URL / Фото", f"admin:content:set_img:{post.id}"),
+    ])
+    rows.append([
+        _btn("🎬 Видео (TikTok / Reels 9:16)", f"admin:content:make_video:{post.id}"),
     ])
 
     if post.status in [
@@ -1074,6 +1078,90 @@ async def content_regenerate_art_callback(callback: CallbackQuery) -> None:
             f"❌ <b>Ошибка генерации арта:</b>\n<code>{html.escape(str(e)[:300])}</code>",
             reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]]),
         )
+
+
+@router.callback_query(F.data.startswith("admin:content:make_video:"))
+async def content_make_video_callback(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await _deny(callback)
+        return
+    if not callback.message:
+        return
+    post_id = int(callback.data.split(":")[3])
+    await callback.answer("Запускаю сборку вертикального видео 9:16...")
+
+    status_msg = await callback.message.answer(
+        f"🎬 <b>Создаю вертикальное видео (9:16) для поста #{post_id}</b>\n\n"
+        "⏳ Готовлю сценарий, кадры, русскую озвучку и монтаж MP4... Обычно это занимает 15–30 сек.",
+    )
+
+    vid_res = None
+    try:
+        async with AsyncSessionFactory() as session:
+            post = await social.get_post_with_variants(session, post_id)
+            if not post:
+                await _safe_edit_text(status_msg, "❌ Пост не найден.")
+                return
+
+            story_title = post.target_story.title if post.target_story else ""
+            sample_text = post.source_text or ""
+            for v in post.variants:
+                if v.text:
+                    sample_text = v.text
+                    break
+            existing_ref = next((v.image_url for v in post.variants if v.image_url), None)
+
+        vid_gen = VideoContentGenerator(bot=callback.message.bot)
+        vid_res = await vid_gen.generate_video_for_post(
+            topic=post.topic,
+            source_text=sample_text,
+            target_story=story_title,
+            existing_image_ref=existing_ref,
+        )
+
+        if not (vid_res.is_success and vid_res.video_path and os.path.exists(vid_res.video_path)):
+            err_msg = vid_res.error_message or "Не удалось собрать видео."
+            await _safe_edit_text(
+                status_msg,
+                f"⚠️ <b>Ошибка генерации видео для поста #{post_id}:</b>\n<code>{html.escape(err_msg[:300])}</code>",
+                reply_markup=_menu([
+                    [_btn("🔄 Попробовать снова", f"admin:content:make_video:{post_id}")],
+                    [_btn("🔙 К посту", f"admin:content:post:{post_id}")],
+                ]),
+            )
+            return
+
+        voice_note = "🎙 С русской озвучкой" if vid_res.has_voiceover else "🔇 Без озвучки (резервный режим)"
+        hook_line = html.escape(vid_res.script.hook_title) if vid_res.script else html.escape(post.topic)
+        tags_line = html.escape(vid_res.script.hashtags) if vid_res.script else "#КлубРомантики"
+        caption = (
+            f"🎬 <b>Видео для TikTok / Reels / Shorts (пост #{post_id})</b>\n"
+            f"📌 <b>{hook_line}</b>\n"
+            f"⏱ {vid_res.duration_seconds} сек • {vid_res.width}×{vid_res.height} • {voice_note}\n\n"
+            f"<i>{tags_line}</i>"
+        )
+
+        await callback.message.answer_video(
+            video=FSInputFile(vid_res.video_path),
+            caption=caption,
+            width=vid_res.width,
+            height=vid_res.height,
+            supports_streaming=True,
+            reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]]),
+        )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.exception("Failed to generate video for post %s: %s", post_id, e)
+        await _safe_edit_text(
+            status_msg,
+            f"❌ <b>Ошибка генерации видео:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+            reply_markup=_menu([[_btn("🔙 К посту", f"admin:content:post:{post_id}")]]),
+        )
+    finally:
+        cleanup_video_result(vid_res)
 
 
 @router.callback_query(F.data.startswith("admin:content:regen:"))
