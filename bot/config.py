@@ -57,9 +57,9 @@ class Settings(BaseSettings):
     # Video Generation (TikTok / Reels / Shorts 9:16)
     video_generation_enabled: bool = True
     video_voice: str = "ru-RU-SvetlanaNeural"
-    video_width: int = 720
-    video_height: int = 1280
-    video_fps: int = 24
+    video_width: int = 540
+    video_height: int = 960
+    video_fps: int = 15
 
     # Cloudflare Workers AI
     cloudflare_api_token: str | None = None

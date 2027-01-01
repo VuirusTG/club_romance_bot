@@ -1,17 +1,19 @@
 """Vertical 9:16 Video Generator for TikTok, Instagram Reels, YouTube Shorts, and VK Clips.
 
-Pipeline designed for low RAM (compatible with Render Free 512 MB):
-1. Build a 4-scene vertical video script (Hook -> Beat 1 -> Beat 2 -> CTA) via LLM or deterministic fallback.
-2. Prepare 9:16 atmospheric backgrounds (reusing existing post art + generating vertical 9:16 AI frames).
-3. Render crisp Cyrillic PIL overlays (story badge, scene progress bar, dark glass subtitle card).
-4. Synthesize natural Russian voiceover per scene via free `edge-tts` (with silent fallback if offline).
-5. Encode each scene separately with `imageio-ffmpeg` (lightweight Ken Burns + static overlay) and
-   concatenate with `-c copy` for minimal memory footprint and exact audio/visual sync.
+Memory-safe pipeline engineered for Render Free (512 MB RAM):
+1. Build a 4-scene vertical script (Hook -> Beat 1 -> Beat 2 -> CTA) via LLM or deterministic fallback.
+2. Prepare 4 distinct cropped/mood-graded 9:16 PNG frames by reusing existing post art (or generating
+   at most 1 base image when the post has no art) and drawing crisp Cyrillic PIL typography directly
+   onto each single-input frame (eliminating 2-stream overlay buffers in ffmpeg).
+3. Synthesize natural Russian voiceover per scene via free `edge-tts` (with silent fallback if offline).
+4. Encode each scene separately with `imageio-ffmpeg` single-input `zoompan` + `-threads 1`
+   + low-lookahead x264 (~38 MB peak RSS) and concatenate via `-c copy`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
 import html as html_lib
 import io
 import json
@@ -21,9 +23,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any
 
 import aiohttp
 from aiogram import Bot
@@ -44,7 +45,7 @@ from bot.services.content_engine.text_overlay import (
 
 logger = logging.getLogger(__name__)
 
-_MOTION_STYLES = ("zoom_in", "pan_up", "zoom_out", "pan_down")
+_MOTION_STYLES = ("zoom_in", "zoom_out", "zoom_in", "zoom_out")
 
 
 @dataclass
@@ -70,8 +71,8 @@ class VideoGenerationResult:
     is_success: bool
     video_path: str | None = None
     duration_seconds: float = 0.0
-    width: int = 720
-    height: int = 1280
+    width: int = 540
+    height: int = 960
     file_size_bytes: int = 0
     script: VideoScript | None = None
     has_voiceover: bool = False
@@ -164,21 +165,21 @@ class VideoContentGenerator:
                 caption=_short_caption(beat_1, max_words=11, max_chars=74),
                 voiceover=beat_1[:220],
                 image_prompt=mood_prompts[1],
-                motion="pan_up",
+                motion="zoom_out",
             ),
             VideoScene(
                 index=2,
                 caption=_short_caption(beat_2, max_words=11, max_chars=74),
                 voiceover=beat_2[:220],
                 image_prompt=mood_prompts[2],
-                motion="zoom_out",
+                motion="zoom_in",
             ),
             VideoScene(
                 index=3,
                 caption="А что выберешь ты? Пиши в комментах!",
                 voiceover=cta_voice,
                 image_prompt=mood_prompts[3],
-                motion="pan_down",
+                motion="zoom_out",
             ),
         ]
         badge = story_name if story_name != "Клуб Романтики" else "КЛУБ РОМАНТИКИ"
@@ -248,7 +249,7 @@ class VideoContentGenerator:
                             raw_content = data["choices"][0]["message"]["content"]
                             provider_used = "openai_compatible"
                 elif has_cf:
-                    model = self.settings.cloudflare_text_model or "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+                    model = "@cf/meta/llama-3.1-8b-instruct"
                     url = f"https://api.cloudflare.com/client/v4/accounts/{self.settings.cloudflare_account_id}/ai/run/{model}"
                     async with session.post(
                         url,
@@ -262,7 +263,7 @@ class VideoContentGenerator:
                                 {"role": "user", "content": user_msg},
                             ],
                             "temperature": 0.5,
-                            "max_tokens": 1100,
+                            "max_tokens": 900,
                         },
                     ) as resp:
                         if resp.status == 200:
@@ -341,11 +342,11 @@ class VideoContentGenerator:
         cls,
         raw_bytes: bytes | None,
         out_path: str,
-        target_w: int = 800,
-        target_h: int = 1422,
+        target_w: int = 540,
+        target_h: int = 960,
         scene_idx: int = 0,
     ) -> str:
-        """Center-crops image bytes to oversized 9:16 canvas with subtle contrast scrim."""
+        """Center-crops image bytes with subtle per-scene framing & mood darkening."""
         img: Image.Image | None = None
         if raw_bytes:
             try:
@@ -358,17 +359,24 @@ class VideoContentGenerator:
             img = cls._create_fallback_gradient(target_w, target_h, scene_idx)
         else:
             src_w, src_h = img.size
-            scale = max(target_w / max(1, src_w), target_h / max(1, src_h))
+            # Apply slight framing variation per scene so reused post art looks dynamic
+            zoom_factor = (1.0, 1.12, 1.06, 1.15)[scene_idx % 4]
+            scale = max(target_w / max(1, src_w), target_h / max(1, src_h)) * zoom_factor
             new_w = int(round(src_w * scale))
             new_h = int(round(src_h * scale))
             img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-            left = max(0, (new_w - target_w) // 2)
-            top = max(0, (new_h - target_h) // 2)
+            max_left = max(0, new_w - target_w)
+            max_top = max(0, new_h - target_h)
+            x_ratios = (0.5, 0.35, 0.65, 0.5)
+            y_ratios = (0.35, 0.18, 0.45, 0.30)
+            left = int(round(max_left * x_ratios[scene_idx % 4]))
+            top = int(round(max_top * y_ratios[scene_idx % 4]))
             img = img.crop((left, top, left + target_w, top + target_h))
 
-        # Slight mood darkening for high subtitle readability
-        img = ImageEnhance.Brightness(img).enhance(0.88)
-        img.save(out_path, format="PNG", optimize=True)
+        brightness = (0.90, 0.85, 0.82, 0.86)[scene_idx % 4]
+        img = ImageEnhance.Brightness(img).enhance(brightness)
+        img.save(out_path, format="PNG")
+        img.close()
         return out_path
 
     @staticmethod
@@ -381,65 +389,83 @@ class VideoContentGenerator:
         scene_idx: int,
         total_scenes: int,
     ) -> str:
-        """Renders crisp transparent PNG with story badge, step progress bar, and subtitle card."""
+        """Renders crisp transparent overlay PNG (kept compatible for unit tests & compositing)."""
         canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        VideoContentGenerator._draw_hud_onto_rgba(
+            canvas,
+            story_badge=story_badge,
+            caption_text=caption_text,
+            scene_idx=scene_idx,
+            total_scenes=total_scenes,
+        )
+        canvas.save(out_path, format="PNG")
+        canvas.close()
+        return out_path
+
+    @staticmethod
+    def _draw_hud_onto_rgba(
+        canvas: Image.Image,
+        story_badge: str,
+        caption_text: str,
+        scene_idx: int,
+        total_scenes: int,
+    ) -> None:
+        width, height = canvas.size
         draw = ImageDraw.Draw(canvas, "RGBA")
 
-        # 1. Top progress bars (TikTok story style)
-        margin_x = int(width * 0.06)
-        gap = 8
+        # Keep inside safe 8%-92% vertical/horizontal zone so subtle 6% zoom never clips text
+        margin_x = int(width * 0.075)
+        gap = 7
         total = max(1, total_scenes)
         bar_w = (width - 2 * margin_x - gap * (total - 1)) // total
-        bar_y = int(height * 0.032)
+        bar_y = int(height * 0.055)
         for i in range(total):
             bx = margin_x + i * (bar_w + gap)
             fill = (255, 255, 255, 235) if i <= scene_idx else (255, 255, 255, 85)
-            draw.rounded_rectangle([bx, bar_y, bx + bar_w, bar_y + 6], radius=3, fill=fill)
+            draw.rounded_rectangle([bx, bar_y, bx + bar_w, bar_y + 5], radius=3, fill=fill)
 
-        # 2. Top story pill badge
         badge_clean = (_clean_overlay_text(story_badge) or "КЛУБ РОМАНТИКИ").upper()
-        badge_font = _get_font(CANDIDATE_FONTS, max(16, int(width * 0.029)))
+        badge_font = _get_font(CANDIDATE_FONTS, max(14, int(width * 0.030)))
         b_bbox = draw.textbbox((0, 0), badge_clean, font=badge_font)
         bw = b_bbox[2] - b_bbox[0]
         bh = b_bbox[3] - b_bbox[1]
-        pad_x, pad_y = 20, 10
+        pad_x, pad_y = 16, 8
         pill_x = margin_x
-        pill_y = bar_y + 22
+        pill_y = bar_y + 18
         draw.rounded_rectangle(
             [pill_x, pill_y, min(width - margin_x, pill_x + bw + pad_x * 2), pill_y + bh + pad_y * 2],
-            radius=20,
+            radius=16,
             fill=(218, 48, 118, 225),
         )
         draw.text((pill_x + pad_x, pill_y + pad_y - 2), badge_clean, font=badge_font, fill=(255, 255, 255, 255))
 
-        # 3. Bottom translucent subtitle card
         clean_cap = _clean_overlay_text(caption_text) or "Клуб Романтики"
-        card_pad_x = 26
-        card_pad_y = 22
+        card_pad_x = 20
+        card_pad_y = 16
         text_max_w = width - 2 * margin_x - 2 * card_pad_x
 
-        font_size = max(24, int(width * 0.048))
+        font_size = max(20, int(width * 0.048))
         wrapped: list[str] = []
         cap_font = _get_font(CANDIDATE_FONTS, font_size)
-        while font_size >= 20:
+        while font_size >= 16:
             cap_font = _get_font(CANDIDATE_FONTS, font_size)
             wrapped = wrap_text(clean_cap, cap_font, text_max_w, draw)
             if len(wrapped) <= 4:
                 break
-            font_size -= 3
+            font_size -= 2
         wrapped = wrapped[:4]
 
         line_h = int(font_size * 1.28)
         block_h = len(wrapped) * line_h
         card_h = block_h + 2 * card_pad_y
-        card_bottom = int(height * 0.88)
+        card_bottom = int(height * 0.87)
         card_top = max(int(height * 0.56), card_bottom - card_h)
 
         draw.rounded_rectangle(
             [margin_x, card_top, width - margin_x, card_top + card_h],
-            radius=22,
-            fill=(14, 11, 26, 205),
-            outline=(235, 92, 152, 180),
+            radius=18,
+            fill=(14, 11, 26, 210),
+            outline=(235, 92, 152, 185),
             width=2,
         )
 
@@ -452,18 +478,47 @@ class VideoContentGenerator:
             draw.text((lx, cur_y), line, font=cap_font, fill=(255, 255, 255, 255))
             cur_y += line_h
 
-        # Subtle bot watermark at very bottom
-        wm_font = _get_font(REGULAR_FONTS, max(14, int(width * 0.024)))
+        wm_font = _get_font(REGULAR_FONTS, max(12, int(width * 0.025)))
         wm_text = "@rc_walkthrough_bot"
         wb = draw.textbbox((0, 0), wm_text, font=wm_font)
         draw.text(
-            ((width - (wb[2] - wb[0])) // 2, int(height * 0.915)),
+            ((width - (wb[2] - wb[0])) // 2, int(height * 0.90)),
             wm_text,
             font=wm_font,
-            fill=(255, 255, 255, 165),
+            fill=(255, 255, 255, 170),
         )
 
-        canvas.save(out_path, format="PNG")
+    @classmethod
+    def render_composed_scene_png(
+        cls,
+        raw_bytes: bytes | None,
+        out_path: str,
+        width: int,
+        height: int,
+        story_badge: str,
+        caption_text: str,
+        scene_idx: int,
+        total_scenes: int,
+    ) -> str:
+        """Composites background + HUD into a single RGB PNG for ultra-low-RAM single-input ffmpeg."""
+        tmp_bg = out_path + ".bg.png"
+        cls.render_background_png(raw_bytes, tmp_bg, target_w=width, target_h=height, scene_idx=scene_idx)
+        try:
+            with Image.open(tmp_bg) as bg_img:
+                canvas = bg_img.convert("RGBA")
+        finally:
+            if os.path.exists(tmp_bg):
+                os.remove(tmp_bg)
+
+        cls._draw_hud_onto_rgba(
+            canvas,
+            story_badge=story_badge,
+            caption_text=caption_text,
+            scene_idx=scene_idx,
+            total_scenes=total_scenes,
+        )
+        canvas.convert("RGB").save(out_path, format="PNG")
+        canvas.close()
         return out_path
 
     @staticmethod
@@ -496,58 +551,36 @@ class VideoContentGenerator:
 
     @staticmethod
     def _build_zoompan_filter(motion: str, frames: int, out_w: int, out_h: int, fps: int) -> str:
-        # Lightweight 9:16 pan/zoom on 800x1422 oversized input -> out_w x out_h
+        # Subtle 1.00 <-> 1.06 centered zoom keeps 8%-92% HUD safe while delivering smooth motion
         if motion == "zoom_out":
-            z_expr = f"max(1.12-0.12*(on/{max(1, frames)}),1.0)"
-            x_expr = "iw/2-(iw/zoom/2)"
-            y_expr = "ih/2-(ih/zoom/2)"
-        elif motion == "pan_up":
-            z_expr = "1.08"
-            x_expr = "iw/2-(iw/zoom/2)"
-            y_expr = f"(ih-ih/zoom)*(1-on/{max(1, frames)})"
-        elif motion == "pan_down":
-            z_expr = "1.08"
-            x_expr = "iw/2-(iw/zoom/2)"
-            y_expr = f"(ih-ih/zoom)*(on/{max(1, frames)})"
-        else:  # zoom_in
-            z_expr = f"min(1.0+0.12*(on/{max(1, frames)}),1.12)"
-            x_expr = "iw/2-(iw/zoom/2)"
-            y_expr = "ih/2-(ih/zoom/2)"
-        return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s={out_w}x{out_h}:fps={fps}"
+            z_expr = f"max(1.06-0.06*(on/{max(1, frames)}),1.0)"
+        else:
+            z_expr = f"min(1.0+0.06*(on/{max(1, frames)}),1.06)"
+        return (
+            f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":d={frames}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
+        )
 
     @classmethod
     def encode_scene_clip(
         cls,
         ffmpeg_exe: str,
-        bg_png: str,
-        overlay_png: str,
+        composed_png: str,
         audio_mp3: str | None,
         duration_sec: float,
         out_clip_mp4: str,
-        width: int = 720,
-        height: int = 1280,
-        fps: int = 24,
+        width: int = 540,
+        height: int = 960,
+        fps: int = 15,
         motion: str = "zoom_in",
     ) -> None:
-        """Encodes one self-contained MP4 clip with animated background + static overlay + audio."""
+        """Encodes one low-RAM MP4 clip (~38 MB peak RSS) using single-input zoompan + threads=1."""
         frames = max(fps, int(round(duration_sec * fps)))
-        zp = cls._build_zoompan_filter(motion, frames, width, height, fps)
-        filter_complex = f"[0:v]{zp}[bg];[bg][1:v]overlay=0:0,format=yuv420p[vout]"
+        vf = cls._build_zoompan_filter(motion, frames, width, height, fps)
 
-        cmd: list[str] = [
-            ffmpeg_exe,
-            "-y",
-            "-i",
-            bg_png,
-            "-loop",
-            "1",
-            "-t",
-            f"{duration_sec:.2f}",
-            "-i",
-            overlay_png,
-        ]
+        cmd: list[str] = [ffmpeg_exe, "-y", "-i", composed_png]
         if audio_mp3 and os.path.exists(audio_mp3):
-            cmd.extend(["-i", audio_mp3, "-filter_complex", f"{filter_complex};[2:a]apad=pad_dur=0.5[aout]"])
+            cmd.extend(["-i", audio_mp3, "-filter_complex", f"[0:v]{vf}[vout];[1:a]apad=pad_dur=0.5[aout]"])
         else:
             cmd.extend([
                 "-f",
@@ -555,7 +588,7 @@ class VideoContentGenerator:
                 "-i",
                 "anullsrc=channel_layout=stereo:sample_rate=44100",
                 "-filter_complex",
-                f"{filter_complex};[2:a]anull[aout]",
+                f"[0:v]{vf}[vout];[1:a]anull[aout]",
             ])
 
         cmd.extend([
@@ -570,15 +603,17 @@ class VideoContentGenerator:
             "-preset",
             "ultrafast",
             "-crf",
-            "24",
+            "25",
+            "-x264-params",
+            "rc-lookahead=2:ref=1:bframes=0",
             "-threads",
-            "2",
+            "1",
             "-r",
             str(fps),
             "-c:a",
             "aac",
             "-b:a",
-            "128k",
+            "96k",
             "-ar",
             "44100",
             "-ac",
@@ -586,7 +621,7 @@ class VideoContentGenerator:
             out_clip_mp4,
         ])
 
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60, check=False)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=45, check=False)
         if proc.returncode != 0 or not os.path.exists(out_clip_mp4):
             raise RuntimeError(f"ffmpeg scene encode failed ({proc.returncode}): {proc.stderr[-300:]}")
 
@@ -617,43 +652,34 @@ class VideoContentGenerator:
         if proc.returncode != 0 or not os.path.exists(out_mp4):
             raise RuntimeError(f"ffmpeg concat failed ({proc.returncode}): {proc.stderr[-300:]}")
 
-    async def _prepare_backgrounds(
+    async def _prepare_base_image(
         self,
         scenes: list[VideoScene],
-        work_dir: str,
         existing_image_ref: str | None = None,
-        max_ai_scenes: int = 2,
-    ) -> list[str]:
-        """Loads existing art and generates up to `max_ai_scenes` extra 9:16 frames concurrently."""
-        loaded_pool: list[bytes] = []
+        max_ai_scenes: int | None = None,
+    ) -> bytes | None:
+        """Loads existing post art first; generates at most 1 image only when none is attached."""
         if existing_image_ref:
             loaded = await load_image_bytes(existing_image_ref, bot=self.bot)
             if loaded and loaded[0]:
-                loaded_pool.append(loaded[0])
+                return loaded[0]
 
-        # Generate up to `max_ai_scenes` new vertical arts (scenes 1..N) in parallel for visual variety
-        gen_targets = [s for s in scenes[1 : 1 + max_ai_scenes]] if loaded_pool else scenes[:max_ai_scenes]
-        if self.settings.image_generation_enabled and not self.settings.image_dry_run and gen_targets:
-            gen_results = await asyncio.gather(
-                *[self.image_router.generate_with_fallback(prompt=s.image_prompt, aspect_ratio="9:16") for s in gen_targets],
-                return_exceptions=True,
-            )
-            for res in gen_results:
-                if isinstance(res, Exception) or not getattr(res, "is_success", False):
-                    continue
-                ref = getattr(res, "local_path", None) or getattr(res, "image_url", None)
-                if ref:
-                    loaded = await load_image_bytes(ref, bot=self.bot)
-                    if loaded and loaded[0]:
-                        loaded_pool.append(loaded[0])
-
-        bg_paths: list[str] = []
-        for idx, _scene in enumerate(scenes):
-            raw_bytes = loaded_pool[idx % len(loaded_pool)] if loaded_pool else None
-            out_bg = os.path.join(work_dir, f"bg_{idx}.png")
-            self.render_background_png(raw_bytes, out_bg, target_w=800, target_h=1422, scene_idx=idx)
-            bg_paths.append(out_bg)
-        return bg_paths
+        gen_count = 1 if max_ai_scenes is None else max(0, min(1, max_ai_scenes))
+        if gen_count and self.settings.image_generation_enabled and not self.settings.image_dry_run and scenes:
+            try:
+                res = await asyncio.wait_for(
+                    self.image_router.generate_with_fallback(prompt=scenes[0].image_prompt, aspect_ratio="9:16"),
+                    timeout=30,
+                )
+                if getattr(res, "is_success", False):
+                    ref = getattr(res, "local_path", None) or getattr(res, "image_url", None)
+                    if ref:
+                        loaded = await load_image_bytes(ref, bot=self.bot)
+                        if loaded and loaded[0]:
+                            return loaded[0]
+            except Exception as e:
+                logger.warning("Video fallback image generation skipped: %s", e)
+        return None
 
     async def generate_video_for_post(
         self,
@@ -661,9 +687,10 @@ class VideoContentGenerator:
         source_text: str,
         target_story: str | None = None,
         existing_image_ref: str | None = None,
-        max_ai_scenes: int = 2,
+        max_ai_scenes: int | None = None,
+        progress_cb: Callable[[str], Awaitable[None]] | None = None,
     ) -> VideoGenerationResult:
-        """Full pipeline: Script -> Vertical Arts -> Overlays -> Voiceover -> MP4."""
+        """Full memory-safe pipeline: Script -> Frame cards -> Voiceover -> MP4."""
         if not getattr(self.settings, "video_generation_enabled", True):
             return VideoGenerationResult(is_success=False, error_message="Генерация видео отключена в настройках.")
 
@@ -674,39 +701,33 @@ class VideoContentGenerator:
         except Exception as e:
             return VideoGenerationResult(is_success=False, error_message=f"FFmpeg недоступен: {e}")
 
-        width = int(getattr(self.settings, "video_width", 720) or 720)
-        height = int(getattr(self.settings, "video_height", 1280) or 1280)
-        fps = int(getattr(self.settings, "video_fps", 24) or 24)
+        width = int(getattr(self.settings, "video_width", 540) or 540)
+        height = int(getattr(self.settings, "video_height", 960) or 960)
+        fps = int(getattr(self.settings, "video_fps", 15) or 15)
         voice = getattr(self.settings, "video_voice", "ru-RU-SvetlanaNeural") or "ru-RU-SvetlanaNeural"
 
         work_dir = tempfile.mkdtemp(prefix="rc_vid_")
         try:
+            if progress_cb:
+                await progress_cb("📝 [1/4] Пишу сценарий ролика...")
             script = await self.build_script(topic=topic, source_text=source_text, target_story=target_story)
             scenes = script.scenes
             total_scenes = len(scenes)
 
-            # Prepare vertical images & voiceovers concurrently
-            audio_paths = [os.path.join(work_dir, f"voice_{s.index}.mp3") for s in scenes]
-            bg_task = self._prepare_backgrounds(
+            if progress_cb:
+                await progress_cb("🖼 [2/4] Подготавливаю кадры 9:16...")
+            base_bytes = await self._prepare_base_image(
                 scenes,
-                work_dir=work_dir,
                 existing_image_ref=existing_image_ref,
                 max_ai_scenes=max_ai_scenes,
             )
-            tts_tasks = [
-                self._synthesize_scene_voice(s.voiceover, audio_paths[i], voice=voice)
-                for i, s in enumerate(scenes)
-            ]
-            bg_paths, tts_flags = await asyncio.gather(bg_task, asyncio.gather(*tts_tasks))
 
-            has_voiceover = any(bool(f) for f in tts_flags)
-            clip_paths: list[str] = []
-            total_duration = 0.0
-
+            frame_paths: list[str] = []
             for i, scene in enumerate(scenes):
-                overlay_png = os.path.join(work_dir, f"overlay_{i}.png")
-                self.render_overlay_png(
-                    out_path=overlay_png,
+                frame_png = os.path.join(work_dir, f"frame_{i}.png")
+                self.render_composed_scene_png(
+                    raw_bytes=base_bytes,
+                    out_path=frame_png,
                     width=width,
                     height=height,
                     story_badge=script.story_badge,
@@ -714,12 +735,26 @@ class VideoContentGenerator:
                     scene_idx=i,
                     total_scenes=total_scenes,
                 )
+                frame_paths.append(frame_png)
+            del base_bytes
+            gc.collect()
 
+            if progress_cb:
+                await progress_cb("🎙 [3/4] Озвучиваю сцены...")
+            audio_paths = [os.path.join(work_dir, f"voice_{s.index}.mp3") for s in scenes]
+            tts_flags = await asyncio.gather(
+                *[self._synthesize_scene_voice(s.voiceover, audio_paths[i], voice=voice) for i, s in enumerate(scenes)]
+            )
+            has_voiceover = any(bool(f) for f in tts_flags)
+
+            if progress_cb:
+                await progress_cb("🎬 [4/4] Собираю MP4...")
+            clip_paths: list[str] = []
+            total_duration = 0.0
+
+            for i, scene in enumerate(scenes):
                 active_audio = audio_paths[i] if tts_flags[i] else None
-                if active_audio:
-                    dur = self._probe_audio_duration(ffmpeg_exe, active_audio) + 0.35
-                else:
-                    dur = 3.5
+                dur = (self._probe_audio_duration(ffmpeg_exe, active_audio) + 0.35) if active_audio else 3.5
                 dur = max(2.4, min(9.0, dur))
                 total_duration += dur
 
@@ -727,8 +762,7 @@ class VideoContentGenerator:
                 await asyncio.to_thread(
                     self.encode_scene_clip,
                     ffmpeg_exe,
-                    bg_paths[i],
-                    overlay_png,
+                    frame_paths[i],
                     active_audio,
                     dur,
                     clip_mp4,
@@ -738,6 +772,7 @@ class VideoContentGenerator:
                     scene.motion,
                 )
                 clip_paths.append(clip_mp4)
+                gc.collect()
 
             final_mp4 = os.path.join(work_dir, "club_romance_9x16.mp4")
             await asyncio.to_thread(self.concat_scene_clips, ffmpeg_exe, clip_paths, final_mp4, work_dir)

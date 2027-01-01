@@ -1092,7 +1092,7 @@ async def content_make_video_callback(callback: CallbackQuery) -> None:
 
     status_msg = await callback.message.answer(
         f"🎬 <b>Создаю вертикальное видео (9:16) для поста #{post_id}</b>\n\n"
-        "⏳ Готовлю сценарий, кадры, русскую озвучку и монтаж MP4... Обычно это занимает 15–30 сек.",
+        "⏳ Инициализация...",
     )
 
     vid_res = None
@@ -1100,7 +1100,12 @@ async def content_make_video_callback(callback: CallbackQuery) -> None:
         async with AsyncSessionFactory() as session:
             post = await social.get_post_with_variants(session, post_id)
             if not post:
-                await _safe_edit_text(status_msg, "❌ Пост не найден.")
+                await _safe_edit_text(
+                    status_msg,
+                    "❌ <b>Пост не найден.</b>\n"
+                    "<i>Если бот недавно перезапускался на Render, временная база данных могла сброситься — создайте пост заново в меню контента.</i>",
+                    reply_markup=_menu([[_btn("📋 В меню контента", "admin:content:home")]]),
+                )
                 return
 
             story_title = post.target_story.title if post.target_story else ""
@@ -1111,12 +1116,19 @@ async def content_make_video_callback(callback: CallbackQuery) -> None:
                     break
             existing_ref = next((v.image_url for v in post.variants if v.image_url), None)
 
+        async def _update_progress(stage_text: str) -> None:
+            await _safe_edit_text(
+                status_msg,
+                f"🎬 <b>Создаю вертикальное видео (9:16) для поста #{post_id}</b>\n\n{html.escape(stage_text)}",
+            )
+
         vid_gen = VideoContentGenerator(bot=callback.message.bot)
         vid_res = await vid_gen.generate_video_for_post(
             topic=post.topic,
             source_text=sample_text,
             target_story=story_title,
             existing_image_ref=existing_ref,
+            progress_cb=_update_progress,
         )
 
         if not (vid_res.is_success and vid_res.video_path and os.path.exists(vid_res.video_path)):

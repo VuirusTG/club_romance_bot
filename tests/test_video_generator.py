@@ -52,23 +52,39 @@ def test_video_frame_render_and_real_mp4_assembly(tmp_path, monkeypatch):
     src_img.save(src_path, format="JPEG")
 
     bg_path = str(tmp_path / "bg.png")
-    VideoContentGenerator.render_background_png(None, bg_path, target_w=800, target_h=1422, scene_idx=0)
+    VideoContentGenerator.render_background_png(None, bg_path, target_w=540, target_h=960, scene_idx=0)
     with Image.open(bg_path) as b:
-        assert b.size == (800, 1422)
+        assert b.size == (540, 960)
 
     ov_path = str(tmp_path / "ov.png")
     VideoContentGenerator.render_overlay_png(
         out_path=ov_path,
-        width=720,
-        height=1280,
+        width=540,
+        height=960,
         story_badge="Секрет Небес 2",
         caption_text="Какой выбор за алмазы спасёт отношения?",
         scene_idx=1,
         total_scenes=4,
     )
     with Image.open(ov_path) as ov:
-        assert ov.size == (720, 1280)
+        assert ov.size == (540, 960)
         assert ov.mode == "RGBA"
+
+    comp_path = str(tmp_path / "composed.png")
+    with open(src_path, "rb") as fh:
+        VideoContentGenerator.render_composed_scene_png(
+            raw_bytes=fh.read(),
+            out_path=comp_path,
+            width=540,
+            height=960,
+            story_badge="Секрет Небес 2",
+            caption_text="Проверяем встроенный HUD",
+            scene_idx=0,
+            total_scenes=4,
+        )
+    with Image.open(comp_path) as comp:
+        assert comp.size == (540, 960)
+        assert comp.mode == "RGB"
 
     # End-to-end MP4 assembly using real imageio-ffmpeg binary (short 4-scene silent fallback)
     mock_router = MagicMock()
@@ -108,13 +124,20 @@ def test_video_frame_render_and_real_mp4_assembly(tmp_path, monkeypatch):
     monkeypatch.setattr(vg_mod.VideoContentGenerator, "_synthesize_scene_voice", AsyncMock(return_value=False))
 
     async def _run():
+        stages: list[str] = []
+
+        async def _progress(msg: str) -> None:
+            stages.append(msg)
+
         res = await gen.generate_video_for_post(
             topic="Развилка в Секрете Небес 2",
             source_text="Цена сцены 50 алмазов. Разбираем последствия выбора.",
             target_story="Секрет Небес 2",
             existing_image_ref=src_path,
-            max_ai_scenes=1,
+            max_ai_scenes=0,
+            progress_cb=_progress,
         )
+        assert len(stages) == 4
         assert res.is_success is True, res.error_message
         assert res.video_path and os.path.exists(res.video_path)
         assert res.file_size_bytes > 1000
